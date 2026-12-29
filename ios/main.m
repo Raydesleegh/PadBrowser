@@ -96,6 +96,11 @@ static char PlaybackStatus;
 @property (nonatomic) BOOL switching;
 @property (nonatomic, strong) UIButton *tabButton, *menuButton, *playButton;
 @property (nonatomic, strong) AVPlayerViewController *streamScreen;
+@property (nonatomic, strong) UIButton *qualityButton;
+@property (nonatomic, copy) NSDictionary<NSNumber *, NSURL *> *qualityURLs;
+@property (nonatomic, strong) NSNumber *quality, *pendingQuality;
+@property (nonatomic) CMTime resumeTime;
+@property (nonatomic) BOOL resumePlaying;
 @property (nonatomic) unsigned long long playbackID;
 @property (nonatomic, strong) NSURL *verificationVideo;
 @property (nonatomic, copy) NSString *browserAgent;
@@ -137,10 +142,15 @@ static char PlaybackStatus;
     [self.address setContentCompressionResistancePriority:200 forAxis:UILayoutConstraintAxisHorizontal];
     [self.address setContentHuggingPriority:100 forAxis:UILayoutConstraintAxisHorizontal];
     self.playButton = [self button:@"播放" action:@selector(playOnline)];
+    self.qualityButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.qualityButton.tintColor = Accent(); self.qualityButton.hidden = YES;
+    self.qualityButton.titleLabel.font = self.playButton.titleLabel.font;
+    [self.qualityButton.heightAnchor constraintEqualToConstant:44].active = YES;
+    [self.qualityButton addTarget:self action:@selector(showQualities) forControlEvents:UIControlEventTouchUpInside];
     self.tabButton = [self button:@"标签 1" action:@selector(showTabs)];
     self.menuButton = [self button:@"更多" action:@selector(menu)];
     UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[self.back,self.forward,self.address,self.reload,
-        self.playButton, self.tabButton, self.menuButton]];
+        self.playButton, self.qualityButton, self.tabButton, self.menuButton]];
     bar.spacing = 8; bar.alignment = UIStackViewAlignmentCenter;
     self.status = Label(@"", 12, [UIColor colorWithWhite:0.85 alpha:1]);
     self.status.lineBreakMode = NSLineBreakByTruncatingTail; self.status.numberOfLines = 1;
@@ -586,8 +596,11 @@ static char PlaybackStatus;
     self.findBar.hidden = YES; [self.term resignFirstResponder]; self.term.text = @"";
 }
 - (void)presentSheet:(UIAlertController *)sheet {
-    sheet.popoverPresentationController.sourceView = self.menuButton;
-    sheet.popoverPresentationController.sourceRect = self.menuButton.bounds;
+    [self presentSheet:sheet from:self.menuButton];
+}
+- (void)presentSheet:(UIAlertController *)sheet from:(UIButton *)button {
+    sheet.popoverPresentationController.sourceView = button;
+    sheet.popoverPresentationController.sourceRect = button.bounds;
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:sheet animated:YES completion:nil];
 }
@@ -712,10 +725,11 @@ static char PlaybackStatus;
         // Ask the cookie store separately: host-only cookies must not cross sites.
         NSString *cookie = youtube ? WatchCookie(@"https://www.youtube.com/watch") : @"";
         NSString *mobileCookie = youtube ? WatchCookie(@"https://m.youtube.com/watch") : @"";
-        int verify = 0; char *alternate = NULL;
+        int verify = 0; char *details = NULL;
         char *raw = PBStartPlayback(ticket, (char *)url.absoluteString.UTF8String,
-            (char *)cookie.UTF8String, (char *)mobileCookie.UTF8String, (char *)agent.UTF8String, (char *)snapshot.UTF8String, &verify, &alternate);
-        NSString *backup = alternate ? [NSString stringWithUTF8String:alternate] : nil; free(alternate);
+            (char *)cookie.UTF8String, (char *)mobileCookie.UTF8String, (char *)agent.UTF8String, (char *)snapshot.UTF8String, &verify, &details);
+        NSData *data = details ? [NSData dataWithBytesNoCopy:details length:strlen(details) freeWhenDone:YES] : nil;
+        NSDictionary *options = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSString *result = [NSString stringWithUTF8String:raw]; free(raw);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ticket != self.playbackID) return;
@@ -728,6 +742,20 @@ static char PlaybackStatus;
             NSURL *local = [NSURL URLWithString:result];
             NSURL *root = local.URLByDeletingLastPathComponent;
             [ProxyProtocol setPlaybackRoot:root];
+            if (youtube) {
+                NSMutableDictionary *urls = [@{@0:local} mutableCopy];
+                NSDictionary *choices = options[@"qualities"];
+                if ([choices isKindOfClass:NSDictionary.class]) {
+                    for (NSString *key in choices) {
+                        NSString *path = choices[key];
+                        if (key.integerValue > 0 && [path hasPrefix:root.absoluteString]) {
+                            urls[@(key.integerValue)] = [NSURL URLWithString:path];
+                        }
+                    }
+                }
+                self.qualityURLs = urls; self.quality = @0;
+            }
+            NSString *backup = options[@"backup"];
             self.backupStream = [backup hasPrefix:root.absoluteString] ? [NSURL URLWithString:backup] : nil;
             [self showPlayer:local];
         });
@@ -748,6 +776,8 @@ static char PlaybackStatus;
     [screen.player.currentItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial|NSKeyValueObservingOptionNew context:&PlaybackStatus];
     if (self.watchID) {
         [self watchScript:@"dock"];
+        self.qualityButton.hidden = NO; self.qualityButton.enabled = NO;
+        [self updateQualityTitle];
         [self addChildViewController:screen];
         screen.view.translatesAutoresizingMaskIntoConstraints = NO;
         [self.playerDock addSubview:screen.view];
@@ -768,19 +798,99 @@ static char PlaybackStatus;
         [self presentViewController:screen animated:YES completion:^{[screen.player play];}];
     }
 }
+- (NSString *)qualityName:(NSNumber *)height {
+    return height.integerValue ? [NSString stringWithFormat:@"%@p",height] : @"自动";
+}
+- (void)updateQualityTitle {
+    NSString *title = [@"画质 · " stringByAppendingString:[self qualityName:self.quality]];
+    [self.qualityButton setTitle:title forState:UIControlStateNormal];
+}
+- (void)showQualities {
+    AVPlayerItem *item = self.streamScreen.player.currentItem;
+    if (self.presentedViewController || item.status != AVPlayerItemStatusReadyToPlay || self.pendingQuality) return;
+    CGSize size = item.presentationSize;
+    NSString *note = size.width > 0 && size.height > 0 ?
+        [NSString stringWithFormat:@"当前画面 %.0f × %.0f",size.width,size.height] : @"";
+    if (self.qualityURLs.count <= 1) note = [note stringByAppendingString:@"  暂无可手动选择的画质"];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"播放画质" message:note
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    NSMutableArray *heights = [self.qualityURLs.allKeys mutableCopy];
+    [heights removeObject:@0];
+    [heights sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b){return [b compare:a];}];
+    [heights insertObject:@0 atIndex:0];
+    for (NSNumber *height in heights) {
+        NSString *title = [self qualityName:height];
+        if ([height isEqual:self.quality]) title = [@"✓  " stringByAppendingString:title];
+        [self addTo:sheet title:title block:^{
+            if (item == self.streamScreen.player.currentItem && ![height isEqual:self.quality]) [self switchQuality:height];
+        }];
+    }
+    [self presentSheet:sheet from:self.qualityButton];
+}
+- (void)replaceStreamItem:(NSURL *)url {
+    AVPlayer *player = self.streamScreen.player;
+    [player.currentItem removeObserver:self forKeyPath:@"status" context:&PlaybackStatus];
+    AVPlayerItem *next = [AVPlayerItem playerItemWithURL:url];
+    [player replaceCurrentItemWithPlayerItem:next];
+    [next addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial|NSKeyValueObservingOptionNew context:&PlaybackStatus];
+}
+- (void)switchQuality:(NSNumber *)height {
+    AVPlayer *player = self.streamScreen.player;
+    NSURL *url = self.qualityURLs[height];
+    if (!url || self.pendingQuality || player.currentItem.status != AVPlayerItemStatusReadyToPlay) return;
+    if ([url isEqual:self.qualityURLs[self.quality]]) {
+        self.quality = height; [self updateQualityTitle]; return;
+    }
+    self.pendingQuality = height; self.qualityButton.enabled = NO;
+    self.resumePlaying = player.timeControlStatus != AVPlayerTimeControlStatusPaused;
+    // Live manifests have no stable VOD timeline. Join at their default position.
+    self.resumeTime = CMTIME_IS_NUMERIC(player.currentItem.duration) ? player.currentTime : kCMTimeInvalid;
+    [player pause];
+    self.status.text = @"正在切换画质…";
+    [self replaceStreamItem:url];
+}
+- (void)finishQualitySwitch:(AVPlayer *)player {
+    BOOL restored = [self.pendingQuality isEqual:self.quality];
+    self.quality = self.pendingQuality; self.pendingQuality = nil;
+    [self updateQualityTitle];
+    self.status.text = restored ? @"所选画质不可用，已恢复原画质" : @"内嵌系统播放器 · 视频通过当前节点加载";
+    AVPlayerItem *item = player.currentItem;
+    BOOL resume = self.resumePlaying;
+    if (CMTIME_IS_NUMERIC(self.resumeTime) && CMTIME_IS_NUMERIC(item.duration)) {
+        [player seekToTime:self.resumeTime toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.streamScreen.player.currentItem != item) return;
+                self.qualityButton.enabled = YES;
+                if (resume && finished) [player play];
+            });
+        }];
+    } else {
+        self.qualityButton.enabled = YES;
+        if (resume) [player play];
+    }
+}
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context != &PlaybackStatus) { [super observeValueForKeyPath:keyPath ofObject:object change:change context:context]; return; }
     dispatch_async(dispatch_get_main_queue(), ^{
         AVPlayer *player = self.streamScreen.player;
         if (object != player.currentItem) return;
-        if (player.currentItem.status == AVPlayerItemStatusReadyToPlay) self.backupStream = nil;
-        if (player.currentItem.status != AVPlayerItemStatusFailed) return;
-        if (self.backupStream) {
-            AVPlayerItem *next = [AVPlayerItem playerItemWithURL:self.backupStream];
+        if (player.currentItem.status == AVPlayerItemStatusReadyToPlay) {
             self.backupStream = nil;
-            [player.currentItem removeObserver:self forKeyPath:@"status" context:&PlaybackStatus];
-            [player replaceCurrentItemWithPlayerItem:next];
-            [next addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial|NSKeyValueObservingOptionNew context:&PlaybackStatus];
+            if (self.pendingQuality) [self finishQualitySwitch:player];
+            else self.qualityButton.enabled = YES;
+            return;
+        }
+        if (player.currentItem.status != AVPlayerItemStatusFailed) return;
+        if (self.pendingQuality && ![self.pendingQuality isEqual:self.quality]) {
+            self.pendingQuality = self.quality;
+            [self replaceStreamItem:self.qualityURLs[self.quality]];
+            return;
+        }
+        if (self.backupStream) {
+            NSURL *backup = self.backupStream; self.backupStream = nil;
+            NSMutableDictionary *urls = self.qualityURLs.mutableCopy;
+            urls[@0] = backup; self.qualityURLs = urls;
+            [self replaceStreamItem:backup];
             [player play]; return;
         }
         self.status.text = @"无法在线播放：正片流不可用、节点受限或系统不支持该格式";
@@ -798,6 +908,8 @@ static char PlaybackStatus;
         [self.streamScreen.view removeFromSuperview]; [self.streamScreen removeFromParentViewController];
         self.dockHeight.constant = 0;
     }
+    self.qualityButton.hidden = YES;
+    self.qualityURLs = nil; self.pendingQuality = nil; self.quality = nil;
     self.watchID = nil; self.watchURL = nil;
     self.waitingForPage = NO;
     self.backupStream = nil; self.streamScreen.player = nil; self.streamScreen = nil;

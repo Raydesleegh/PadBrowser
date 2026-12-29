@@ -24,7 +24,7 @@ flags="-target arm64-apple-ios12.0 -isysroot $SDKROOT"
 "$cc" -target arm64-apple-ios12.0 -isysroot "$SDKROOT" -fobjc-arc -fblocks -Os \
   -Wall -Wno-deprecated-declarations -I"$out" ios/*.m "$out/PadCore.a" \
   -framework UIKit -framework Foundation -framework Security -framework CoreFoundation \
-  -framework AVFoundation -framework AVKit -framework QuartzCore -lresolv -o "$app/PadBrowser"
+  -framework AVFoundation -framework AVKit -framework CoreMedia -framework QuartzCore -lresolv -o "$app/PadBrowser"
 plutil -convert binary1 -o "$app/Info.plist" ios/Info.plist
 xcrun ibtool --compile "$app/Launch.storyboardc" ios/Launch.storyboard \
     --target-device ipad --minimum-deployment-target 12.0 --sdk "$SDKROOT"

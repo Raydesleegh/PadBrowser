@@ -23,21 +23,24 @@ import (
 // Its opaque paths identify resources registered by this playback, never a
 // client-provided destination. Only the existing node transport fetches media.
 type playback struct {
-	client          *http.Client
-	youtube         bool
-	agent, root     string
-	mu              sync.Mutex
-	paths           map[videoSource]string
-	resources       map[string]videoSource
-	urlBytes        int
-	windowRefs      int
-	nextID          uint64
-	windows         map[string][][]string
-	refs            map[string]int
-	first           []byte
-	firstUntil      time.Time
-	primary, backup string
-	generated       map[string][]byte
+	client      *http.Client
+	youtube     bool
+	agent, root string
+	mu          sync.Mutex
+	paths       map[videoSource]string
+	resources   map[string]videoSource
+	urlBytes    int
+	windowRefs  int
+	nextID      uint64
+	windows     map[string][][]string
+	refs        map[string]int
+	first       []byte
+	firstUntil  time.Time
+	primary     string
+	options     playbackOptions
+	fixedHLS    map[string]int
+	tracks      map[string]lazyTrack
+	generated   map[string][]byte
 }
 
 func (p *playback) allowed(u *url.URL) bool {
@@ -51,7 +54,7 @@ func startPlayback(ctx context.Context, tr http.RoundTripper, address string, se
 	return preparePlayback(ctx, tr, address, session, nil)
 }
 
-func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, session youtubeSession, alternate *string) (string, error) {
+func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, session youtubeSession, options *playbackOptions) (string, error) {
 	u, err := url.Parse(address)
 	if err != nil || tr == nil {
 		return "", errStream
@@ -108,8 +111,8 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 		return "", errStream
 	}
 	p.primary = local
-	if alternate != nil {
-		*alternate = p.backup
+	if options != nil {
+		*options = p.options
 	}
 	serving = true
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
@@ -169,22 +172,41 @@ func (p *playback) registerLocked(src videoSource) (string, error) {
 var mediaRange = regexp.MustCompile(`^bytes=([0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19})$`)
 
 func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p.mu.Lock()
 	key := "http://" + r.Host + r.URL.Path
-	src, ok := p.resources[key]
-	p.mu.Unlock()
-	generated := p.generated[key]
-	if (!ok && generated == nil) || (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" {
+	if (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" {
 		w.WriteHeader(404)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if track, ok := p.tracks[key]; ok {
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		data, err := p.loadTrack(ctx, track, p.agent)
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		writeManifest(w, r, data)
+		return
+	}
+	height := p.fixedHLS[key]
+	if height != 0 {
+		key = p.primary
+	}
+	p.mu.Lock()
+	src, ok := p.resources[key]
+	p.mu.Unlock()
+	generated := p.generated[key]
+	if !ok && generated == nil {
+		w.WriteHeader(404)
+		return
+	}
 	if generated != nil {
 		writeManifest(w, r, generated)
 		return
 	}
 	method := r.Method
-	if src.hls {
+	if src.hls && height == 0 {
 		p.mu.Lock()
 		initial := p.first
 		if key != p.primary || time.Now().After(p.firstUntil) {
@@ -198,11 +220,11 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeManifest(w, r, initial)
 			return
 		}
-		method = "GET"
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	if src.hls {
+		method = "GET"
 		var stop context.CancelFunc
 		ctx, stop = context.WithTimeout(ctx, 18*time.Second)
 		defer stop()
@@ -232,6 +254,13 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			w.WriteHeader(502)
 			return
+		}
+		if height != 0 {
+			manifest = qualityMaster(manifest, height, nil)
+			if manifest == nil {
+				w.WriteHeader(502)
+				return
+			}
 		}
 		writeManifest(w, r, manifest)
 		return

@@ -242,7 +242,7 @@ func PBVideoID(address *C.char) *C.char {
 }
 
 //export PBStartPlayback
-func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapshot *C.char, verify *C.int, alternate **C.char) *C.char {
+func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapshot *C.char, verify *C.int, details **C.char) *C.char {
 	guard.Lock()
 	s := current
 	_, active := pending[uint64(n)]
@@ -256,8 +256,8 @@ func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapsh
 	guard.Unlock()
 	// Keep this reservation until dismissal, cancellation or a node change.
 	session := youtubeSession{cookie: C.GoString(cookie), mobileCookie: C.GoString(mobileCookie), agent: C.GoString(agent), snapshot: C.GoString(snapshot)}
-	var backup string
-	local, err := preparePlayback(ctx, s.transport, C.GoString(address), session, &backup)
+	var options playbackOptions
+	local, err := preparePlayback(ctx, s.transport, C.GoString(address), session, &options)
 	if err == errYouTubeLogin {
 		*verify = 1
 	}
@@ -265,8 +265,7 @@ func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapsh
 		PBCancel(n)
 		return C.CString(err.Error())
 	}
-	if backup != "" {
-		*alternate = C.CString(backup)
-	}
+	data, _ := json.Marshal(options)
+	*details = C.CString(string(data))
 	return C.CString(local)
 }

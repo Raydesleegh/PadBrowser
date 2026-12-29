@@ -167,8 +167,9 @@ func TestStreamFallbackAndReuse(t *testing.T) {
 				return nil, errStream
 			}
 		})
-		var alternate string
-		local, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{}, &alternate)
+		var options playbackOptions
+		local, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{}, &options)
+		alternate := options.Backup
 		if err != nil {
 			t.Fatal(err)
 		}

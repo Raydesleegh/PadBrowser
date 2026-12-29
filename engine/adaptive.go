@@ -14,13 +14,17 @@ import (
 
 // Only clear, directly addressed fragmented MP4 tracks. The player reads
 // their original byte ranges via our existing relay; no transcoding or JS.
+func adaptiveVideo(f playerFormat) bool {
+	return f.Height > 0 && f.Height <= 1080 && strings.HasPrefix(f.MimeType, "video/mp4") && strings.Contains(f.MimeType, "avc1")
+}
+
 func adaptivePair(formats []playerFormat) (video, audio playerFormat) {
 	for _, f := range formats {
 		u, err := url.Parse(f.URL)
 		if err != nil || !youtubeMediaURL(u) || f.InitRange.Start != "0" || f.IndexRange.End == "" {
 			continue
 		}
-		if strings.HasPrefix(f.MimeType, "video/mp4") && strings.Contains(f.MimeType, "avc1") && f.Height > video.Height && f.Height <= 1080 {
+		if f.Height > video.Height && adaptiveVideo(f) {
 			video = f
 		}
 		if strings.HasPrefix(f.MimeType, "audio/mp4") && strings.Contains(f.MimeType, "mp4a.40.2") && audio.URL == "" {
@@ -33,38 +37,81 @@ func adaptivePair(formats []playerFormat) (video, audio playerFormat) {
 	return
 }
 
-func (p *playback) adaptiveHLS(ctx context.Context, video, audio playerFormat, agent string) error {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	v, err := p.trackPlaylist(ctx, video, agent)
-	if err != nil {
-		return err
-	}
-	a, err := p.trackPlaylist(ctx, audio, agent)
-	if err != nil {
-		return err
-	}
-	p.primary = p.root + "master.m3u8"
-	p.generated = map[string][]byte{
-		p.primary:             []byte("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"" + p.root + "audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,AUDIO=\"audio\"\n" + p.root + "video.m3u8\n"),
-		p.root + "video.m3u8": v,
-		p.root + "audio.m3u8": a,
-	}
-	return nil
+type lazyTrack struct {
+	url, local          string
+	initEnd, start, end int
 }
 
-func (p *playback) trackPlaylist(ctx context.Context, f playerFormat, agent string) ([]byte, error) {
+func (p *playback) newTrack(f playerFormat) (lazyTrack, error) {
 	initEnd, e1 := strconv.Atoi(f.InitRange.End)
 	start, e2 := strconv.Atoi(f.IndexRange.Start)
 	end, e3 := strconv.Atoi(f.IndexRange.End)
-	if e1 != nil || e2 != nil || e3 != nil || initEnd < 7 || start <= initEnd || end < start || end >= 512<<10 {
-		return nil, errStream
+	if f.InitRange.Start != "0" || e1 != nil || e2 != nil || e3 != nil || initEnd < 7 || start <= initEnd || end < start || end >= 512<<10 {
+		return lazyTrack{}, errStream
 	}
 	local, err := p.registerPinned(videoSource{address: f.URL})
 	if err != nil {
-		return nil, err
+		return lazyTrack{}, errStream
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", f.URL, nil)
+	return lazyTrack{f.URL, local, initEnd, start, end}, nil
+}
+
+func (p *playback) prepareTrack(name string, f playerFormat) bool {
+	key := p.root + name
+	if p.generated[key] != nil || p.tracks[key].local != "" {
+		return true
+	}
+	track, err := p.newTrack(f)
+	if err != nil {
+		return false
+	}
+	if p.tracks == nil {
+		p.tracks = make(map[string]lazyTrack)
+	}
+	if p.generated == nil {
+		p.generated = make(map[string][]byte)
+	}
+	p.tracks[key] = track
+	return true
+}
+
+func (p *playback) trackMaster(name string) []byte {
+	return []byte(`#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="` + p.root + `audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,AUDIO="audio"
+` + p.root + name + "\n")
+}
+
+func (p *playback) adaptiveHLS(ctx context.Context, video, audio playerFormat, agent string) error {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	// Commit only after both indexes pass, so a failed snapshot cannot
+	// leave stale tracks when resolving a new watch-page response.
+	generated := make(map[string][]byte)
+	for _, t := range []struct {
+		name   string
+		format playerFormat
+	}{{"video.m3u8", video}, {"audio.m3u8", audio}} {
+		track, err := p.newTrack(t.format)
+		if err != nil {
+			return err
+		}
+		data, err := p.loadTrack(ctx, track, agent)
+		if err != nil {
+			return err
+		}
+		generated[p.root+t.name] = data
+	}
+	p.primary = p.root + "master.m3u8"
+	p.generated = generated
+	p.generated[p.primary] = p.trackMaster("video.m3u8")
+	return nil
+}
+
+func (p *playback) loadTrack(ctx context.Context, track lazyTrack, agent string) ([]byte, error) {
+	initEnd, start, end, local := track.initEnd, track.start, track.end, track.local
+	req, err := http.NewRequestWithContext(ctx, "GET", track.url, nil)
 	if err != nil {
 		return nil, err
 	}

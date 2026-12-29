@@ -70,6 +70,10 @@ type playerFormat struct {
 	InitRange, IndexRange struct{ Start, End string }
 }
 
+func muxedMP4(f playerFormat) bool {
+	return f.Height > 0 && f.Height <= 1080 && strings.HasPrefix(f.MimeType, "video/mp4") && strings.Contains(f.MimeType, "avc1") && strings.Contains(f.MimeType, "mp4a")
+}
+
 // Decode only the requested video's content, not ads or recommendations.
 func videoSources(data []byte, id string) ([]videoSource, error) {
 	return new(playerData).sources(data, id)
@@ -107,7 +111,7 @@ func (player *playerData) sources(data []byte, id string) ([]videoSource, error)
 	var best videoSource
 	height := 0
 	for _, f := range stream.Formats {
-		if f.Height <= height || f.Height > 1080 || !strings.HasPrefix(f.MimeType, "video/mp4") || !strings.Contains(f.MimeType, "avc1") || !strings.Contains(f.MimeType, "mp4a") {
+		if f.Height <= height || !muxedMP4(f) {
 			continue
 		}
 		if u, err := url.Parse(f.URL); err == nil && youtubeMediaURL(u) {
@@ -325,19 +329,25 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 		if err != nil {
 			return videoSource{}, err
 		}
+		failedMP4 := ""
 		for i, source := range sources {
 			if p.probeSource(ctx, source, agent) {
 				if source.hls && i+1 < len(sources) {
 					// One startup fallback from this exact response, never a new identity.
-					p.backup, _ = p.registerPinned(sources[i+1])
+					p.options.Backup, _ = p.registerPinned(sources[i+1])
 				}
+				p.collectQualities(&player, failedMP4)
 				return source, nil
+			}
+			if !source.hls {
+				failedMP4 = source.address
 			}
 		}
 		if video, audio := adaptivePair(player.StreamingData.AdaptiveFormats); video.URL != "" {
 			if err := p.adaptiveHLS(ctx, video, audio, agent); err != nil {
 				return videoSource{}, errVideoIndex
 			}
+			p.collectQualities(&player, failedMP4)
 			return videoSource{p.primary, true}, nil
 		}
 		if len(sources) > 0 {

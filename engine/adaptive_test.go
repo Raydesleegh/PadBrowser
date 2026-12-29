@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -97,7 +98,7 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 	player.VideoDetails.VideoID = sampleID
 	player.PlayabilityStatus.Status = "OK"
 	files := map[string][]byte{}
-	for name, input := range map[string]string{"video": "testsrc2=size=160x90:rate=10", "audio": "anullsrc=r=44100:cl=stereo"} {
+	for name, input := range map[string]string{"low": "testsrc2=size=128x72:rate=10", "video": "testsrc2=size=160x90:rate=10", "audio": "anullsrc=r=44100:cl=stereo"} {
 		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", input, "-t", "3", "-c:v", "libx264", "-g", "10", "-c:a", "aac", "-movflags", "+frag_keyframe+empty_moov+default_base_moof+global_sidx", "-frag_duration", "1000000", name+".mp4")
 		b, err := os.ReadFile(filepath.Join(dir, name+".mp4"))
 		if err != nil {
@@ -109,9 +110,12 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 			t.Fatal("no sidx")
 		}
 		f := playerFormat{URL: "https://r1.googlevideo.com/" + name, MimeType: "audio/mp4; codecs=mp4a.40.2"}
-		if name == "video" {
+		if name != "audio" {
 			f.MimeType = "video/mp4; codecs=avc1"
 			f.Height = 90
+			if name == "low" {
+				f.Height = 72
+			}
 		}
 		f.InitRange.Start = "0"
 		f.InitRange.End = fmt.Sprint(idx - 1)
@@ -119,7 +123,11 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 		f.IndexRange.End = fmt.Sprint(idx + int(binary.BigEndian.Uint32(b[idx:])) - 1)
 		player.StreamingData.AdaptiveFormats = append(player.StreamingData.AdaptiveFormats, f)
 	}
+	var lowRequests atomic.Int32
 	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/low" {
+			lowRequests.Add(1)
+		}
 		b := files[r.URL.Path]
 		if b == nil || r.URL.Host != "r1.googlevideo.com" || r.Header.Get("Cookie") != "" {
 			t.Errorf("unexpected upstream %v", r.URL)
@@ -137,13 +145,19 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 		return res, nil
 	})
 	snapshot, _ := json.Marshal(player)
-	local, err := startPlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{snapshot: string(snapshot), cookie: "private=1"})
+	var options playbackOptions
+	local, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{snapshot: string(snapshot), cookie: "private=1"}, &options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,nb_read_frames", "-of", "csv=p=0", local)
-	if !strings.Contains(out, "h264,30") || !strings.Contains(out, "aac,") || strings.Contains(out, "N/A") {
-		t.Fatalf("expected decoded A/V tracks: %s", out)
+	if options.Qualities[90] != local || lowRequests.Load() != 0 {
+		t.Fatal("unexpected initial selection", options)
 	}
-	t.Log(out)
+	for _, height := range []int{90, 72} {
+		out := run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,height,nb_read_frames", "-of", "csv=p=0", options.Qualities[height])
+		if !strings.Contains(out, fmt.Sprintf("h264,%d,30", height)) || !strings.Contains(out, "aac,") || strings.Contains(out, "N/A") {
+			t.Fatalf("expected decoded A/V tracks: %s", out)
+		}
+		t.Log(out)
+	}
 }
