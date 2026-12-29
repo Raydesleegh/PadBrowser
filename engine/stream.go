@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,24 +24,26 @@ import (
 // Its opaque paths identify resources registered by this playback, never a
 // client-provided destination. Only the existing node transport fetches media.
 type playback struct {
-	client      *http.Client
-	youtube     bool
-	agent, root string
-	mu          sync.Mutex
-	paths       map[videoSource]string
-	resources   map[string]videoSource
-	urlBytes    int
-	windowRefs  int
-	nextID      uint64
-	windows     map[string][][]string
-	refs        map[string]int
-	first       []byte
-	firstUntil  time.Time
-	primary     string
-	options     playbackOptions
-	fixedHLS    map[string]int
-	tracks      map[string]lazyTrack
-	generated   map[string][]byte
+	client                     *http.Client
+	youtube                    bool
+	agent, root                string
+	mu                         sync.Mutex
+	paths                      map[videoSource]string
+	resources                  map[string]videoSource
+	urlBytes                   int
+	windowRefs                 int
+	nextID                     uint64
+	windows                    map[string][][]string
+	refs                       map[string]int
+	first                      []byte
+	firstUntil                 time.Time
+	primary                    string
+	hd                         atomic.Pointer[playback]
+	watchChecked, guestChecked bool
+	options                    playbackOptions
+	fixedHLS                   map[string]int
+	tracks                     map[string]lazyTrack
+	generated                  map[string][]byte
 }
 
 func (p *playback) allowed(u *url.URL) bool {
@@ -113,6 +116,11 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 	p.primary = local
 	if options != nil {
 		*options = p.options
+		if p.youtube && !(p.watchChecked && p.guestChecked) && len(p.options.Qualities) > 0 && !hasHD(p.options.Qualities) {
+			session.snapshot = ""
+			options.Search = true
+			options.search = func() qualityUpdate { return p.findHD(ctx, id, session) }
+		}
 	}
 	serving = true
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
@@ -173,6 +181,10 @@ var mediaRange = regexp.MustCompile(`^bytes=([0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19
 
 func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := "http://" + r.Host + r.URL.Path
+	if hd := p.hd.Load(); hd != nil && strings.HasPrefix(key, hd.root) {
+		hd.ServeHTTP(w, r)
+		return
+	}
 	if (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" {
 		w.WriteHeader(404)
 		return

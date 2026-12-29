@@ -318,7 +318,7 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 	if session.agent == "" {
 		session.agent = safariUA
 	}
-	// The guest API is only for first use. Do not discard an existing web
+	// Only use the guest API for initial playback without a web session. Do not discard an existing web
 	// session or retry a denied request under another identity.
 	lookup := func(data []byte, err error, agent string) (videoSource, error) {
 		if err != nil {
@@ -375,12 +375,14 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 		}
 	}
 	if session.snapshot == "" && session.cookie == "" && session.mobileCookie == "" {
+		p.guestChecked = true
 		data, err := guestPlayer(ctx, client, id)
 		src, err := lookup(data, err, iosUA)
 		if err == nil || err == errYouTubeLogin || err == errVideoRate || err == errVideoRestricted {
 			return src, iosUA, err
 		}
 	}
+	p.watchChecked = true
 	data, err := watchPlayer(ctx, client.Transport, id, session)
 	src, err := lookup(data, err, session.agent)
 	return src, session.agent, err

@@ -34,6 +34,7 @@ var current *session
 var serialID uint64
 var webIDs = map[uint64]bool{}
 var pending = map[uint64]context.CancelFunc{}
+var hdSearches = map[uint64]func() qualityUpdate{}
 
 //export PBConfigure
 func PBConfigure(uri *C.char) *C.char {
@@ -52,6 +53,7 @@ func PBConfigure(uri *C.char) *C.char {
 			cancel()
 		}
 		delete(pending, n)
+		delete(hdSearches, n)
 		delete(webIDs, n)
 	}
 	old := current
@@ -78,6 +80,7 @@ func PBCancel(n C.ulonglong) {
 	guard.Lock()
 	cancel := pending[uint64(n)]
 	delete(pending, uint64(n))
+	delete(hdSearches, uint64(n))
 	delete(webIDs, uint64(n))
 	guard.Unlock()
 	if cancel != nil {
@@ -111,6 +114,7 @@ func PBClearWeb() {
 			cancel()
 		}
 		delete(pending, n)
+		delete(hdSearches, n)
 		delete(webIDs, n)
 	}
 	guard.Unlock()
@@ -265,7 +269,27 @@ func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapsh
 		PBCancel(n)
 		return C.CString(err.Error())
 	}
+	if options.search != nil {
+		guard.Lock()
+		if _, active := pending[uint64(n)]; active {
+			hdSearches[uint64(n)] = options.search
+		}
+		guard.Unlock()
+	}
 	data, _ := json.Marshal(options)
 	*details = C.CString(string(data))
 	return C.CString(local)
+}
+
+//export PBFindHD
+func PBFindHD(n C.ulonglong) *C.char {
+	guard.Lock()
+	search := hdSearches[uint64(n)]
+	delete(hdSearches, uint64(n))
+	guard.Unlock()
+	if search == nil {
+		return nil
+	}
+	data, _ := json.Marshal(search())
+	return C.CString(string(data))
 }

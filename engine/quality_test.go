@@ -113,3 +113,84 @@ func TestQualityMP4(t *testing.T) {
 		t.Fatal("wrong MP4 quality")
 	}
 }
+
+const lowOnly = `{"videoDetails":{"videoId":"abcdefghI_0"},"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"url":"https://r1.googlevideo.com/low","height":360,"mimeType":"video/mp4; codecs=avc1, mp4a"}]}}`
+
+func TestStreamHDDiscovery(t *testing.T) {
+	for _, test := range []struct {
+		name, watch, public string
+		wantHD              bool
+	}{
+		{"watch-master", sampleStream, "", true},
+		{"public-master", lowOnly, sampleStream, true},
+		{"no-HD", lowOnly, lowOnly, false},
+		{"login", verificationReply, "", false},
+		{"restricted", `{"playabilityStatus":{"status":"UNPLAYABLE"}}`, "", false},
+		{"wrong-video", strings.Replace(sampleStream, sampleID, "01234567890", 1), "", false},
+		{"public-denial", lowOnly, verificationReply, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var watch, api atomic.Int32
+			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != "/watch" && r.Header.Get("Cookie") != "" {
+					t.Error("session on non-watch request")
+				}
+				switch r.URL.Host + r.URL.Path {
+				case "r1.googlevideo.com/low":
+					if r.UserAgent() != "browser" {
+						t.Error("changed original player identity")
+					}
+					return fixture(r, "video/mp4", "0000ftypisomlow"), nil
+				case "www.youtube.com/watch":
+					watch.Add(1)
+					if r.Header.Get("Cookie") != "test=1" || r.UserAgent() != "browser" {
+						t.Error("wrong web session")
+					}
+					return fixture(r, "text/html", "<script>var ytInitialPlayerResponse = "+test.watch+";</script>"), nil
+				case "www.youtube.com/youtubei/v1/player":
+					api.Add(1)
+					if test.public == "" || r.UserAgent() != iosUA {
+						t.Error("unexpected public query")
+					}
+					return fixture(r, "application/json", test.public), nil
+				case "manifest.googlevideo.com/master/index.m3u8":
+					ua := "browser"
+					if test.public != "" {
+						ua = iosUA
+					}
+					if r.UserAgent() != ua {
+						t.Error("wrong media client")
+					}
+					return fixture(r, "application/x-mpegurl", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\n360.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n1080.m3u8\n"), nil
+				default:
+					t.Errorf("unexpected upstream: %s", r.URL)
+					return nil, errStream
+				}
+			})
+			var opts playbackOptions
+			local, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{snapshot: lowOnly, agent: "browser", cookie: "test=1"}, &opts)
+			if err != nil || !opts.Search || opts.search == nil || opts.Qualities[360] != local || watch.Load() != 0 {
+				t.Fatal("missing initial SD stream", err)
+			}
+			update := opts.search()
+			if watch.Load() != 1 || (api.Load() == 1) != (test.public != "") || hasHD(update.Qualities) != test.wantHD || update.Qualities[360] != "" {
+				t.Fatal(update, watch.Load(), api.Load())
+			}
+			if test.wantHD {
+				for _, height := range []int{720, 1080} {
+					body := playGet(t, update.Qualities[height], "", 200)
+					if strings.Contains(body, "googlevideo") || strings.Contains(body, "640x360") || strings.Count(body, "#EXT-X-STREAM-INF:") != 1 {
+						t.Fatal(body)
+					}
+				}
+			} else if update.Note == "" {
+				t.Fatal("missing status")
+			}
+			if !strings.HasSuffix(playGet(t, local, "", 200), "low") {
+				t.Fatal("lost original playback")
+			}
+		})
+	}
+}

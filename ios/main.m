@@ -100,7 +100,9 @@ static char PlaybackStatus;
 @property (nonatomic, copy) NSDictionary<NSNumber *, NSURL *> *qualityURLs;
 @property (nonatomic, strong) NSNumber *quality, *pendingQuality;
 @property (nonatomic) CMTime resumeTime;
-@property (nonatomic) BOOL resumePlaying;
+@property (nonatomic) BOOL resumePlaying, needsHDSearch;
+@property (nonatomic, copy) NSString *qualityNote;
+@property (nonatomic, weak) UIAlertController *qualitySheet;
 @property (nonatomic) unsigned long long playbackID;
 @property (nonatomic, strong) NSURL *verificationVideo;
 @property (nonatomic, copy) NSString *browserAgent;
@@ -743,17 +745,9 @@ static char PlaybackStatus;
             NSURL *root = local.URLByDeletingLastPathComponent;
             [ProxyProtocol setPlaybackRoot:root];
             if (youtube) {
-                NSMutableDictionary *urls = [@{@0:local} mutableCopy];
-                NSDictionary *choices = options[@"qualities"];
-                if ([choices isKindOfClass:NSDictionary.class]) {
-                    for (NSString *key in choices) {
-                        NSString *path = choices[key];
-                        if (key.integerValue > 0 && [path hasPrefix:root.absoluteString]) {
-                            urls[@(key.integerValue)] = [NSURL URLWithString:path];
-                        }
-                    }
-                }
-                self.qualityURLs = urls; self.quality = @0;
+                self.qualityURLs = @{@0:local}; self.quality = @0;
+                [self mergeQualities:options[@"qualities"]];
+                self.needsHDSearch = [options[@"search"] boolValue];
             }
             NSString *backup = options[@"backup"];
             self.backupStream = [backup hasPrefix:root.absoluteString] ? [NSURL URLWithString:backup] : nil;
@@ -798,6 +792,40 @@ static char PlaybackStatus;
         [self presentViewController:screen animated:YES completion:^{[screen.player play];}];
     }
 }
+- (void)mergeQualities:(NSDictionary *)choices {
+    if (![choices isKindOfClass:NSDictionary.class]) return;
+    NSMutableDictionary *urls = self.qualityURLs.mutableCopy;
+    NSString *root = self.qualityURLs[@0].URLByDeletingLastPathComponent.absoluteString;
+    for (NSString *key in choices) {
+        NSString *path = choices[key];
+        NSNumber *height = @(key.integerValue);
+        if (height.integerValue > 0 && !urls[height] && [path hasPrefix:root]) {
+            urls[height] = [NSURL URLWithString:path];
+        }
+    }
+    self.qualityURLs = urls;
+}
+- (void)findHD {
+    self.needsHDSearch = NO;
+    self.qualityNote = @"正在查找高清画质…";
+    unsigned long long ticket = self.playbackID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char *raw = PBFindHD(ticket);
+        NSData *data = raw ? [NSData dataWithBytesNoCopy:raw length:strlen(raw) freeWhenDone:YES] : nil;
+        NSDictionary *update = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ticket != self.playbackID) return;
+            NSUInteger before = self.qualityURLs.count;
+            [self mergeQualities:update[@"qualities"]];
+            BOOL found = self.qualityURLs.count > before;
+            self.qualityNote = found ? nil : (update[@"note"] ?: @"未找到更多画质");
+            if (found && !self.pendingQuality) self.status.text = @"已找到高清画质 · 点「画质」选择";
+            if (self.qualitySheet) {
+                self.qualitySheet.message = found ? @"已找到高清画质，请重新打开菜单选择。" : self.qualityNote;
+            }
+        });
+    });
+}
 - (NSString *)qualityName:(NSNumber *)height {
     return height.integerValue ? [NSString stringWithFormat:@"%@p",height] : @"自动";
 }
@@ -811,7 +839,8 @@ static char PlaybackStatus;
     CGSize size = item.presentationSize;
     NSString *note = size.width > 0 && size.height > 0 ?
         [NSString stringWithFormat:@"当前画面 %.0f × %.0f",size.width,size.height] : @"";
-    if (self.qualityURLs.count <= 1) note = [note stringByAppendingString:@"  暂无可手动选择的画质"];
+    if (self.qualityNote) note = [note stringByAppendingFormat:@"\n%@",self.qualityNote];
+    else if (self.qualityURLs.count <= 1) note = [note stringByAppendingString:@"  暂无可手动选择的画质"];
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"播放画质" message:note
         preferredStyle:UIAlertControllerStyleActionSheet];
     NSMutableArray *heights = [self.qualityURLs.allKeys mutableCopy];
@@ -825,6 +854,7 @@ static char PlaybackStatus;
             if (item == self.streamScreen.player.currentItem && ![height isEqual:self.quality]) [self switchQuality:height];
         }];
     }
+    self.qualitySheet = sheet;
     [self presentSheet:sheet from:self.qualityButton];
 }
 - (void)replaceStreamItem:(NSURL *)url {
@@ -876,6 +906,7 @@ static char PlaybackStatus;
         if (object != player.currentItem) return;
         if (player.currentItem.status == AVPlayerItemStatusReadyToPlay) {
             self.backupStream = nil;
+            if (self.needsHDSearch) [self findHD];
             if (self.pendingQuality) [self finishQualitySwitch:player];
             else self.qualityButton.enabled = YES;
             return;
@@ -909,6 +940,7 @@ static char PlaybackStatus;
         self.dockHeight.constant = 0;
     }
     self.qualityButton.hidden = YES;
+    self.needsHDSearch = NO; self.qualityNote = nil; self.qualitySheet = nil;
     self.qualityURLs = nil; self.pendingQuality = nil; self.quality = nil;
     self.watchID = nil; self.watchURL = nil;
     self.waitingForPage = NO;

@@ -98,7 +98,7 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 	player.VideoDetails.VideoID = sampleID
 	player.PlayabilityStatus.Status = "OK"
 	files := map[string][]byte{}
-	for name, input := range map[string]string{"low": "testsrc2=size=128x72:rate=10", "video": "testsrc2=size=160x90:rate=10", "audio": "anullsrc=r=44100:cl=stereo"} {
+	for name, input := range map[string]string{"low": "testsrc2=size=128x72:rate=10", "video": "testsrc2=size=1280x720:rate=10", "audio": "anullsrc=r=44100:cl=stereo"} {
 		run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", input, "-t", "3", "-c:v", "libx264", "-g", "10", "-c:a", "aac", "-movflags", "+frag_keyframe+empty_moov+default_base_moof+global_sidx", "-frag_duration", "1000000", name+".mp4")
 		b, err := os.ReadFile(filepath.Join(dir, name+".mp4"))
 		if err != nil {
@@ -112,7 +112,7 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 		f := playerFormat{URL: "https://r1.googlevideo.com/" + name, MimeType: "audio/mp4; codecs=mp4a.40.2"}
 		if name != "audio" {
 			f.MimeType = "video/mp4; codecs=avc1"
-			f.Height = 90
+			f.Height = 720
 			if name == "low" {
 				f.Height = 72
 			}
@@ -150,14 +150,40 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if options.Qualities[90] != local || lowRequests.Load() != 0 {
+	if options.Search || options.Qualities[720] != local || lowRequests.Load() != 0 {
 		t.Fatal("unexpected initial selection", options)
 	}
-	for _, height := range []int{90, 72} {
-		out := run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,height,nb_read_frames", "-of", "csv=p=0", options.Qualities[height])
+	checkDecode := func(height int, url string) {
+		t.Helper()
+		out := run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,height,nb_read_frames", "-of", "csv=p=0", url)
 		if !strings.Contains(out, fmt.Sprintf("h264,%d,30", height)) || !strings.Contains(out, "aac,") || strings.Contains(out, "N/A") {
 			t.Fatalf("expected decoded A/V tracks: %s", out)
 		}
 		t.Log(out)
 	}
+	checkDecode(720, local)
+	checkDecode(72, options.Qualities[72])
+
+	// A selected SD MP4 should not prevent later discovery and playback of
+	// a split HD stream, including a separately loaded audio index.
+	sd := strings.Replace(lowOnly, "/low", "/selected", 1)
+	refresh := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/selected":
+			return fixture(r, "video/mp4", "0000ftypisom"), nil
+		case "/watch":
+			return fixture(r, "text/html", "<script>var ytInitialPlayerResponse = "+string(snapshot)+";</script>"), nil
+		default:
+			return tr.RoundTrip(r)
+		}
+	})
+	_, err = preparePlayback(ctx, refresh, "https://youtu.be/"+sampleID, youtubeSession{snapshot: sd, cookie: "private=1"}, &options)
+	if err != nil || options.search == nil || options.Qualities[360] == "" {
+		t.Fatal("missing SD playback", err)
+	}
+	update := options.search()
+	if update.Qualities[720] == "" {
+		t.Fatal(update.Note)
+	}
+	checkDecode(720, update.Qualities[720])
 }
