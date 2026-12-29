@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -238,6 +239,9 @@ func TestStreamWebSessionHD(t *testing.T) {
 		{"late-player", sampleStream, "", "", ""},
 		{"mobile-session", lowOnly, sampleStream, "", ""},
 		{"desktop-session", lowOnly, lowOnly, sampleStream, ""},
+		{"safari-hls-without-direct-hd", missingURL, missingURL, strings.Replace(missingURL, `"adaptiveFormats"`, `"hlsManifestUrl":"https://manifest.googlevideo.com/master/index.m3u8","adaptiveFormats"`, 1), ""},
+		{"server-adaptive", lowOnly, missingURL, strings.Replace(missingURL, `"adaptiveFormats"`, `"serverAbrStreamingUrl":"https://r1.googlevideo.com/private","adaptiveFormats"`, 1), "SABR"},
+		{"signed-formats", lowOnly, missingURL, strings.Replace(missingURL, `"height":1080`, `"height":1080,"signatureCipher":"private"`, 1), "签名"},
 		{"desktop-denied", lowOnly, lowOnly, verificationReply, "桌面观看页：高清查询需要"},
 		{"mobile-denied", lowOnly, verificationReply, "", "观看页：高清查询需要"},
 		{"live-denied", verificationReply, "", "", "当前页面：高清查询需要"},
@@ -250,8 +254,17 @@ func TestStreamWebSessionHD(t *testing.T) {
 			defer cancel()
 			mobile, desktop := 0, 0
 			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				if r.UserAgent() != "webview" || r.Method != "GET" {
-					t.Errorf("unexpected client or method: %s", r.Method)
+				desktopPage := r.URL.Host == "www.youtube.com"
+				desktopMedia := r.URL.Host == "manifest.googlevideo.com" && tc.desktop != ""
+				if desktopPage || desktopMedia {
+					if !strings.Contains(r.UserAgent(), "Macintosh") || !strings.Contains(r.UserAgent(), "Safari/") || strings.Contains(r.UserAgent(), "Mobile/") {
+						t.Error("requested mobile formats for desktop Safari")
+					}
+				} else if r.UserAgent() != "webview" {
+					t.Error("changed original stream client")
+				}
+				if r.Method != "GET" {
+					t.Error("unexpected method")
 				}
 				if r.URL.Path != "/watch" && r.Header.Get("Cookie") != "" {
 					t.Error("cookie on media request")
@@ -336,5 +349,82 @@ func TestStreamSignedInWithoutWatchCookies(t *testing.T) {
 		if !strings.Contains(update.Note, "未获得观看页会话") {
 			t.Fatal(update.Note)
 		}
+	}
+}
+
+// The ordinary player reports HD format metadata and SABR but only a 360p
+// direct MP4. Desktop Safari may add HLS without adding any HD MP4 URLs.
+func TestStreamSafariSixRenditions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const abr = `"serverAbrStreamingUrl":"https://r1.googlevideo.com/abr","adaptiveFormats":[{"height":720},{"height":1080}],`
+	web := strings.Replace(lowOnly, `"formats":`, abr+`"formats":`, 1)
+	desktop := strings.Replace(web, `"formats":`, `"hlsManifestUrl":"https://manifest.googlevideo.com/api/manifest/hls_variant/example","formats":`, 1)
+	levels := []int{144, 240, 360, 480, 720, 1080}
+	widths := []int{256, 426, 640, 854, 1280, 1920}
+	var master strings.Builder
+	master.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n")
+	for i, h := range levels {
+		fmt.Fprintf(&master, "#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.4d401f,mp4a.40.2\",RESOLUTION=%dx%d\nhttps://manifest.googlevideo.com/%d.m3u8\n", h*2000, widths[i], h, h)
+	}
+	var requests atomic.Int32
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/watch" && r.Header.Get("Cookie") != "" {
+			t.Error("cookie on media request")
+		}
+		switch r.URL.Host + r.URL.Path {
+		case "r1.googlevideo.com/low":
+			return fixture(r, "video/mp4", "0000ftypisomlow"), nil
+		case "www.youtube.com/watch":
+			if r.Header.Get("Cookie") != "session=sample" {
+				t.Error("missing web session")
+			}
+			response := web
+			if r.URL.Query().Get("app") == "desktop" && r.UserAgent() == desktopSafariUA {
+				response = desktop
+			}
+			return fixture(r, "text/html", mobilePlaceholder+`<script>var ytInitialPlayerResponse = `+response+`;</script>`), nil
+		case "manifest.googlevideo.com/api/manifest/hls_variant/example":
+			requests.Add(1)
+			if r.UserAgent() != desktopSafariUA {
+				t.Error("wrong master profile")
+			}
+			return fixture(r, "application/x-mpegurl", master.String()), nil
+		case "manifest.googlevideo.com/1080.m3u8":
+			if r.UserAgent() != desktopSafariUA {
+				t.Error("wrong rendition profile")
+			}
+			return fixture(r, "application/x-mpegurl", "#EXTM3U\n#EXTINF:2,\nclip.ts\n#EXT-X-ENDLIST\n"), nil
+		default:
+			t.Error("unexpected request", r.URL.Path)
+			return nil, errStream
+		}
+	})
+	session := youtubeSession{snapshot: web, cookie: "session=sample", agent: "mobile-webview"}
+	var opts playbackOptions
+	low, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, session, &opts)
+	if err != nil || opts.search == nil || len(opts.Qualities) != 1 || opts.Qualities[360] != low {
+		t.Fatal("missing initial SD", err)
+	}
+	update := opts.search(session)
+	if len(update.Qualities) != 5 || update.Qualities[360] != "" {
+		t.Fatal(update)
+	}
+	for _, h := range levels {
+		if h != 360 && update.Qualities[h] == "" {
+			t.Errorf("missing %dp", h)
+		}
+	}
+	selected := playGet(t, update.Qualities[1080], "", 200)
+	if requests.Load() != 1 || strings.Count(selected, "#EXT-X-STREAM-INF:") != 1 || !strings.Contains(selected, "1920x1080") || strings.Contains(selected, "googlevideo") {
+		t.Fatal("bad cached master", selected, requests.Load())
+	}
+	lines := strings.Split(strings.TrimSpace(selected), "\n")
+	playGet(t, lines[len(lines)-1], "", 200)
+	if !strings.Contains(playGet(t, update.Qualities[720], "", 200), "1280x720") {
+		t.Fatal("wrong refreshed variant")
+	}
+	if !strings.HasSuffix(playGet(t, low, "", 200), "low") {
+		t.Fatal("lost SD fallback")
 	}
 }

@@ -140,8 +140,10 @@ func (p *playback) additionalHD(ctx context.Context, id string, data []byte, age
 		extra.primary = extra.paths[sources[0]]
 	}
 	extra.collectQualities(&player, "")
-	// Fixed variants fetch a fresh master. Don't retain the auto-start cache.
-	extra.first = nil
+	// Retain the validated master for the first manual selection only.
+	if len(extra.fixedHLS) == 0 {
+		extra.first = nil
+	}
 	if !hasHD(extra.options.Qualities) {
 		report.observe(&player, extra.primary != "")
 		return nil, nil
@@ -153,10 +155,14 @@ func (p *playback) additionalHD(ctx context.Context, id string, data []byte, age
 type hdReport struct {
 	webSignedIn                                   bool
 	hasHD, directHD, compatibleHD, failedManifest bool
+	serverAbr, signedHD                           bool
 }
 
 func (r *hdReport) observe(player *playerData, gotManifest bool) {
 	stream := player.StreamingData
+	// These are protocol hints only, never destinations for the media relay.
+	r.serverAbr = r.serverAbr || stream.HasServerAbr || stream.ServerAbrStreamingURL != ""
+	r.signedHD = r.signedHD || stream.HasSignedHD
 	if stream.HLSManifestURL != "" && !gotManifest {
 		r.failedManifest = true
 	}
@@ -167,6 +173,7 @@ func (r *hdReport) observe(player *playerData, gotManifest bool) {
 			}
 			r.hasHD = true
 			if f.URL == "" {
+				r.signedHD = r.signedHD || f.SignatureCipher != "" || f.Cipher != ""
 				continue
 			}
 			r.directHD = true
@@ -185,6 +192,12 @@ func (r hdReport) note() string {
 		return "观看页有高清视频，但缺少可用的音轨或分段索引。"
 	case r.directHD:
 		return "观看页提供的高清编码或分辨率不受本播放器支持。"
+	case r.serverAbr && r.signedHD:
+		return "网页使用 SABR 和签名格式，未找到系统播放器可用的高清清单。"
+	case r.serverAbr:
+		return "网页提供了 SABR 流，系统播放器不支持该协议，未找到兼容的高清清单。"
+	case r.signedHD:
+		return "网页的高清格式需要由网站播放器处理签名，未找到可用的高清清单。"
 	case r.hasHD:
 		return "观看页列出了高清画质，但没有提供可直接播放的高清地址。"
 	default:
@@ -248,10 +261,16 @@ func (p *playback) findHD(ctx context.Context, id string, session youtubeSession
 		if (!desktop && p.watchChecked) || (desktop && !session.hasCookies()) {
 			continue
 		}
+		view := session
+		if desktop {
+			// app=desktop alone leaves the mobile WebView's media profile in
+			// effect. Keep the matching profile for the master and segments.
+			view.agent = desktopSafariUA
+		}
 		pageCtx, stop := context.WithTimeout(ctx, 6*time.Second)
-		data, err := watchPage(pageCtx, p.client.Transport, id, session, desktop)
+		data, err := watchPage(pageCtx, p.client.Transport, id, view, desktop)
 		if err == nil {
-			extra, err = p.additionalHD(pageCtx, id, data, session.agent, &report)
+			extra, err = p.additionalHD(pageCtx, id, data, view.agent, &report)
 		}
 		if pageCtx.Err() != nil {
 			err = pageCtx.Err()

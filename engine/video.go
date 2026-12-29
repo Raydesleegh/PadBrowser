@@ -43,6 +43,10 @@ func youtubeID(u *url.URL) string {
 }
 
 const safariUA = "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+// Desktop Safari advertises native HLS playback, unlike the embedded iOS
+// WebView. Use only for the requested desktop view and its related streams.
+const desktopSafariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
 const iosVersion = "20.37.4"
 const iosUA = "com.google.ios.youtube/" + iosVersion + " (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 
@@ -60,15 +64,18 @@ type playerData struct {
 	VideoDetails      struct{ VideoID string }
 	PlayabilityStatus struct{ Status, Reason string }
 	StreamingData     struct {
-		HLSManifestURL           string
-		Formats, AdaptiveFormats []playerFormat
+		HLSManifestURL            string
+		ServerAbrStreamingURL     string
+		HasServerAbr, HasSignedHD bool
+		Formats, AdaptiveFormats  []playerFormat
 	}
 }
 
 type playerFormat struct {
-	URL, MimeType         string
-	Height                int
-	InitRange, IndexRange struct{ Start, End string }
+	URL, MimeType           string
+	SignatureCipher, Cipher string
+	Height                  int
+	InitRange, IndexRange   struct{ Start, End string }
 }
 
 func muxedMP4(f playerFormat) bool {
@@ -261,8 +268,7 @@ func watchPage(ctx context.Context, tr http.RoundTripper, id string, session you
 	}
 	u := &url.URL{Scheme: "https", Host: host, Path: "/watch", RawQuery: "v=" + id}
 	if desktop {
-		// Request the desktop presentation of the same watch page. The
-		// browser UA and per-host session rules do not change.
+		// Present the desktop site while keeping the same host-scoped cookies.
 		u.RawQuery += "&app=desktop"
 	}
 	for hops := 0; ; hops++ {

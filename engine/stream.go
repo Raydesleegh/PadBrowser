@@ -228,7 +228,7 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	method := r.Method
-	if src.hls && height == 0 {
+	if src.hls {
 		p.mu.Lock()
 		initial := p.first
 		if key != p.primary || time.Now().After(p.firstUntil) {
@@ -239,7 +239,7 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.mu.Unlock()
 		if initial != nil {
-			writeManifest(w, r, initial)
+			writeRendition(w, r, initial, height)
 			return
 		}
 	}
@@ -277,14 +277,7 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(502)
 			return
 		}
-		if height != 0 {
-			manifest = qualityMaster(manifest, height, nil)
-			if manifest == nil {
-				w.WriteHeader(502)
-				return
-			}
-		}
-		writeManifest(w, r, manifest)
+		writeRendition(w, r, manifest, height)
 		return
 	}
 	// Never forward remote redirects, playlist MIME types or a disguised
@@ -343,6 +336,18 @@ func (r *idleReader) Read(b []byte) (int, error) {
 	n, err := r.Reader.Read(b)
 	r.timer.Stop()
 	return n, err
+}
+
+// Apply the same quality selection to a cached master and a fresh one.
+func writeRendition(w http.ResponseWriter, r *http.Request, manifest []byte, height int) {
+	if height != 0 {
+		manifest = qualityMaster(manifest, height, nil)
+		if manifest == nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+	}
+	writeManifest(w, r, manifest)
 }
 
 func writeManifest(w http.ResponseWriter, r *http.Request, b []byte) {

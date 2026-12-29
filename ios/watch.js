@@ -45,24 +45,41 @@
             return list.concat((stream[key] || []).slice(0,limit).filter(function(f){return f && !f.url;})).slice(0,limit);
         }
         var formats = combine('formats',32);
-        // Some players only publish the resolved URL on the actual element.
-        // Use only known muxed itags; a video-only track must not lose audio.
-        var src = video && (video.src || video.currentSrc);
-        if (src && src.length < 16384 && !(player && player.classList && player.classList.contains('ad-showing'))) {
+        // currentSrc can be different from the src attribute. Look at both
+        // and at the site's own <source> list, without initiating playback.
+        var resolved = [], seenMedia = Object.create(null);
+        function addMedia(src, type) {
+            if (!src || src.length > 16384 || seenMedia[src]) return;
+            seenMedia[src] = true;
             try {
                 var u = new URL(src), tag = u.searchParams.get('itag');
-                if (u.protocol === 'https:' && /\.googlevideo\.com$/.test(u.host)) {
-                    if (u.pathname === '/videoplayback' && /^(18|22)$/.test(tag)) {
-                        formats.unshift({url:src, height:tag === '18' ? 360 : 720, mimeType:'video/mp4; codecs="avc1, mp4a"'});
-                    }
-                    if (!manifest && u.pathname.indexOf('/api/manifest/hls') === 0) manifest = src;
+                if (u.protocol !== 'https:' || u.username || u.password || !/\.googlevideo\.com$/.test(u.host)) return;
+                // Only known muxed formats; never present video-only MP4 as a complete stream.
+                if (u.pathname === '/videoplayback' && /^(18|22)$/.test(tag)) {
+                    resolved.push({url:src, height:tag === '18' ? 360 : 720, mimeType:'video/mp4; codecs="avc1, mp4a"'});
                 }
+                if (!manifest && (u.pathname.indexOf('/api/manifest/hls') === 0 || /\.m3u8$/i.test(u.pathname) ||
+                    /^application\/(?:vnd\.apple\.mpegurl|x-mpegurl)(?:;|$)/i.test(type || ''))) manifest = src;
             } catch (_) {}
         }
+        if (video && !(player && player.classList && player.classList.contains('ad-showing'))) {
+            addMedia(video.currentSrc);
+            addMedia(video.src);
+            var children = video.querySelectorAll ? video.querySelectorAll('source[src]') : [];
+            for (var i = 0; i < Math.min(children.length, 16); i++) addMedia(children[i].src, children[i].type);
+        }
+        formats = resolved.concat(formats);
+        // Report protocol presence only. Do not send opaque playback parameters.
+        var hasServerAbr = sources.some(function (s) {return !!s.serverAbrStreamingUrl;});
+        var hasSignedHD = sources.some(function (s) {
+            return (s.adaptiveFormats || []).slice(0,96).some(function (f) {
+                return f && f.height >= 720 && !f.url && (f.signatureCipher || f.cipher);
+            });
+        });
         var data = JSON.stringify({webSignedIn:webSignedIn, videoDetails:{videoId:id}, playabilityStatus:info.playabilityStatus,
-            streamingData:{hlsManifestUrl:manifest, formats:formats, adaptiveFormats:combine('adaptiveFormats',96)}},
+            streamingData:{hasServerAbr:hasServerAbr, hasSignedHD:hasSignedHD, hlsManifestUrl:manifest, formats:formats, adaptiveFormats:combine('adaptiveFormats',96)}},
             ['webSignedIn','videoDetails','videoId','playabilityStatus','status','reason','streamingData','hlsManifestUrl','formats',
-             'adaptiveFormats','url','height','mimeType','initRange','indexRange','start','end']);
+             'hasServerAbr','hasSignedHD','adaptiveFormats','url','height','mimeType','initRange','indexRange','start','end']);
         return data.length < 1048576 ? data : '';
     }
     if (action === 'restore') {
