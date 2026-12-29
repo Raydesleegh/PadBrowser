@@ -181,7 +181,7 @@ func TestStreamDecodeAdaptive(t *testing.T) {
 	if err != nil || options.search == nil || options.Qualities[360] == "" {
 		t.Fatal("missing SD playback", err)
 	}
-	update := options.search()
+	update := options.search(youtubeSession{cookie: "private=1", snapshot: sd})
 	if update.Qualities[720] == "" {
 		t.Fatal(update.Note)
 	}

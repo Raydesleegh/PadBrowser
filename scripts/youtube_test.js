@@ -88,6 +88,15 @@ console.log('YouTube click routing passed');
     win.ytInitialPlayerResponse.playabilityStatus.status='LOGIN_REQUIRED';
     assert.ok(!watch('snapshot').includes(manifest));
     delete win.ytInitialPlayerResponse;
+    win.ytplayer={bootstrapPlayerResponse:{videoDetails:{videoId:id},playabilityStatus:{status:'OK'},
+        streamingData:{hlsManifestUrl:manifest,adaptiveFormats:[hd]}}};
+    win.ytcfg={get(key){assert.equal(key,'LOGGED_IN');return true;}};
+    const signedIn=JSON.parse(watch('snapshot'));
+    assert.equal(signedIn.webSignedIn,true);
+    assert.equal(signedIn.streamingData.hlsManifestUrl,manifest);
+    win.ytplayer.bootstrapPlayerResponse.videoDetails.videoId='01234567890';
+    assert.ok(!watch('snapshot').includes(manifest));
+    delete win.ytplayer; delete win.ytcfg;
     info.videoDetails.videoId = '01234567890';assert.equal(watch('snapshot'),'');info.videoDetails.videoId=id;
     watch('dock');
     assert.ok(video.paused && style);

@@ -40,6 +40,7 @@ type playback struct {
 	primary                    string
 	hd                         atomic.Pointer[playback]
 	watchChecked, guestChecked bool
+	webSignedIn                bool
 	options                    playbackOptions
 	fixedHLS                   map[string]int
 	tracks                     map[string]lazyTrack
@@ -88,6 +89,7 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 	}()
 	source := videoSource{address: address}
 	if p.youtube {
+		session.mobile = u.Host == "m.youtube.com"
 		resolve, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
 		source, p.agent, err = p.resolve(resolve, id, session)
@@ -116,10 +118,18 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 	p.primary = local
 	if options != nil {
 		*options = p.options
-		if p.youtube && !(p.watchChecked && p.guestChecked) && len(p.options.Qualities) > 0 && !hasHD(p.options.Qualities) {
-			session.snapshot = ""
+		if p.youtube && !hasHD(p.options.Qualities) {
+			// Capture no cookies in a long-lived closure. The page can update
+			// its session and playback data while AVPlayer is starting.
+			hadSession, mobile, agent := session.hasCookies(), session.mobile, session.agent
 			options.Search = true
-			options.search = func() qualityUpdate { return p.findHD(ctx, id, session) }
+			options.search = func(current youtubeSession) qualityUpdate {
+				current.agent, current.mobile = agent, mobile
+				if hadSession && !current.hasCookies() {
+					return qualityUpdate{Note: "观看页会话已变化，请刷新页面后重试。"}
+				}
+				return p.findHD(ctx, id, current)
+			}
 		}
 	}
 	serving = true

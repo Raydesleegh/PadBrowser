@@ -11,7 +11,7 @@ import (
 // Only session-local URLs cross the native bridge. Build once before serving.
 type playbackOptions struct {
 	Search    bool `json:"search,omitempty"`
-	search    func() qualityUpdate
+	search    func(youtubeSession) qualityUpdate
 	Backup    string         `json:"backup"`
 	Qualities map[int]string `json:"qualities"`
 }
@@ -128,12 +128,13 @@ func hasHD(choices map[int]string) bool {
 
 // Validate each response independently. No cookies, remote URLs or signed
 // queries cross the native bridge, and tracks from different sources never mix.
-func (p *playback) additionalHD(ctx context.Context, id string, data []byte, agent string) (*playback, error) {
+func (p *playback) additionalHD(ctx context.Context, id string, data []byte, agent string, report *hdReport) (*playback, error) {
 	var player playerData
 	sources, err := player.sources(data, id)
 	if err != nil {
 		return nil, err
 	}
+	report.webSignedIn = report.webSignedIn || player.WebSignedIn
 	extra := &playback{client: p.client, youtube: true, agent: agent, root: p.root + "hd/"}
 	if len(sources) > 0 && sources[0].hls && extra.probeSource(ctx, sources[0], agent) {
 		extra.primary = extra.paths[sources[0]]
@@ -142,9 +143,53 @@ func (p *playback) additionalHD(ctx context.Context, id string, data []byte, age
 	// Fixed variants fetch a fresh master. Don't retain the auto-start cache.
 	extra.first = nil
 	if !hasHD(extra.options.Qualities) {
+		report.observe(&player, extra.primary != "")
 		return nil, nil
 	}
 	return extra, nil
+}
+
+// Aggregate format capabilities only, not addresses or account information.
+type hdReport struct {
+	webSignedIn                                   bool
+	hasHD, directHD, compatibleHD, failedManifest bool
+}
+
+func (r *hdReport) observe(player *playerData, gotManifest bool) {
+	stream := player.StreamingData
+	if stream.HLSManifestURL != "" && !gotManifest {
+		r.failedManifest = true
+	}
+	for _, formats := range [][]playerFormat{stream.Formats, stream.AdaptiveFormats} {
+		for _, f := range formats {
+			if f.Height < 720 {
+				continue
+			}
+			r.hasHD = true
+			if f.URL == "" {
+				continue
+			}
+			r.directHD = true
+			if adaptiveVideo(f) {
+				r.compatibleHD = true
+			}
+		}
+	}
+}
+
+func (r hdReport) note() string {
+	switch {
+	case r.failedManifest:
+		return "观看页的 HLS 播放清单无法读取或不受支持。"
+	case r.compatibleHD:
+		return "观看页有高清视频，但缺少可用的音轨或分段索引。"
+	case r.directHD:
+		return "观看页提供的高清编码或分辨率不受本播放器支持。"
+	case r.hasHD:
+		return "观看页列出了高清画质，但没有提供可直接播放的高清地址。"
+	default:
+		return "本次观看页只提供了标清画质。"
+	}
 }
 
 // Report stable, user-facing reasons only. Never include response text or URLs.
@@ -162,8 +207,6 @@ func hdFailure(err error) qualityUpdate {
 		return qualityUpdate{Note: "播放信息格式不支持或与当前视频不匹配。"}
 	case errVideoTimeout, context.DeadlineExceeded:
 		return qualityUpdate{Note: "查询高清画质超时，仍可使用原画质。"}
-	case nil:
-		return qualityUpdate{Note: "本次未取得兼容的高清播放地址，仍可使用原画质。"}
 	default:
 		return qualityUpdate{Note: "高清查询失败，仍可使用原画质。"}
 	}
@@ -181,31 +224,50 @@ func (p *playback) findHD(ctx context.Context, id string, session youtubeSession
 	if ctx.Err() != nil {
 		return hdFailure(ctx.Err())
 	}
+	if session.agent == "" {
+		session.agent = safariUA
+	}
 	var extra *playback
-	if !p.watchChecked {
-		// Recheck the same watch page, using its exact host-scoped session.
-		pageCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-		if session.agent == "" {
-			session.agent = safariUA
+	report := hdReport{webSignedIn: p.webSignedIn}
+	if len(session.snapshot) > 0 && len(session.snapshot) <= maxPlayerJSON {
+		var err error
+		extra, err = p.additionalHD(ctx, id, []byte(session.snapshot), session.agent, &report)
+		if err != nil {
+			return hdSourceFailure("当前页面", err)
 		}
-		data, err := watchPlayer(pageCtx, p.client.Transport, id, session)
+	}
+	if extra == nil && report.webSignedIn && !session.hasCookies() {
+		return qualityUpdate{Note: "网页已登录，但播放器未获得观看页会话。请刷新观看页。"}
+	}
+	// Never downgrade a browser session to the anonymous iOS endpoint.
+	// The desktop view is still a /watch navigation with host-scoped cookies.
+	for _, desktop := range []bool{false, true} {
+		if extra != nil || ctx.Err() != nil {
+			break
+		}
+		if (!desktop && p.watchChecked) || (desktop && !session.hasCookies()) {
+			continue
+		}
+		pageCtx, stop := context.WithTimeout(ctx, 6*time.Second)
+		data, err := watchPage(pageCtx, p.client.Transport, id, session, desktop)
 		if err == nil {
-			extra, err = p.additionalHD(pageCtx, id, data, session.agent)
+			extra, err = p.additionalHD(pageCtx, id, data, session.agent, &report)
 		}
 		if pageCtx.Err() != nil {
 			err = pageCtx.Err()
 		}
 		stop()
 		if err != nil {
+			if desktop {
+				return hdSourceFailure("桌面观看页", err)
+			}
 			return hdSourceFailure("观看页", err)
 		}
 	}
-	if extra == nil && !p.guestChecked && ctx.Err() == nil {
-		// Only supplement successful playback and an allowed watch response.
-		// Do not discard the original session or retry a denial as a guest.
+	if extra == nil && !session.hasCookies() && !report.webSignedIn && !p.guestChecked && ctx.Err() == nil {
 		data, err := guestPlayer(ctx, p.client, id)
 		if err == nil {
-			extra, err = p.additionalHD(ctx, id, data, iosUA)
+			extra, err = p.additionalHD(ctx, id, data, iosUA, &report)
 		}
 		if ctx.Err() != nil {
 			err = ctx.Err()
@@ -214,8 +276,11 @@ func (p *playback) findHD(ctx context.Context, id string, session youtubeSession
 			return hdSourceFailure("公开播放接口", err)
 		}
 	}
-	if extra == nil || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return hdFailure(ctx.Err())
+	}
+	if extra == nil {
+		return qualityUpdate{Note: report.note()}
 	}
 	added := make(map[int]string)
 	for h, url := range extra.options.Qualities {

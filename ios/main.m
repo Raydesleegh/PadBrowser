@@ -368,6 +368,7 @@ static char PlaybackStatus;
             return NO;
         }
         if (!self.waitingForPage || ![video isEqual:self.watchID]) [self beginWatch:r.URL video:video];
+        else self.watchURL = r.URL; // Follow same-video redirects to the actual mobile/desktop page.
         if (!self.address.editing) self.address.text = r.URL.absoluteString;
         return YES;
     }
@@ -700,11 +701,18 @@ static char PlaybackStatus;
         if (self.playbackID == ticket && self.waitingForPage) [self resolveWatch];
     });
 }
+- (NSString *)playerSnapshot {
+    NSString *snapshot = [self watchScript:@"snapshot"];
+    return [snapshot hasPrefix:@"{"] && snapshot.length <= 1048576 ? snapshot : @"";
+}
 - (void)resolveWatch {
     self.waitingForPage = NO;
-    NSString *snapshot = [self watchScript:@"snapshot"];
-    if (![snapshot hasPrefix:@"{"] || snapshot.length > 1048576) snapshot = @"";
-    [self resolveStream:self.watchURL snapshot:snapshot];
+    NSURL *page = self.web.request.URL;
+    if ([VideoID(page) isEqual:self.watchID] && [page.scheme isEqual:@"https"] && !page.port &&
+        [@[@"www.youtube.com",@"m.youtube.com"] containsObject:page.host.lowercaseString] && [page.path isEqual:@"/watch"]) {
+        self.watchURL = page;
+    }
+    [self resolveStream:self.watchURL snapshot:[self playerSnapshot]];
 }
 - (void)startStream:(NSURL *)url {
     if (!self.ready || self.playbackID) return;
@@ -809,8 +817,12 @@ static char PlaybackStatus;
     self.needsHDSearch = NO;
     self.qualityNote = @"正在查找高清画质…";
     unsigned long long ticket = self.playbackID;
+    // The site can finish populating its player after our initial snapshot.
+    NSString *snapshot = [self playerSnapshot];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        char *raw = PBFindHD(ticket);
+        NSString *cookie = WatchCookie(@"https://www.youtube.com/watch");
+        NSString *mobileCookie = WatchCookie(@"https://m.youtube.com/watch");
+        char *raw = PBFindHD(ticket, (char *)cookie.UTF8String, (char *)mobileCookie.UTF8String, (char *)snapshot.UTF8String);
         NSData *data = raw ? [NSData dataWithBytesNoCopy:raw length:strlen(raw) freeWhenDone:YES] : nil;
         NSDictionary *update = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{

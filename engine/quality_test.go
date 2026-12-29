@@ -161,6 +161,10 @@ func TestStreamHDDiscovery(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var watch, api atomic.Int32
+			session := youtubeSession{snapshot: lowOnly, agent: "browser"}
+			if test.public == "" {
+				session.cookie = "test=1"
+			}
 			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path != "/watch" && r.Header.Get("Cookie") != "" {
 					t.Error("session on non-watch request")
@@ -173,7 +177,7 @@ func TestStreamHDDiscovery(t *testing.T) {
 					return fixture(r, "video/mp4", "0000ftypisomlow"), nil
 				case "www.youtube.com/watch":
 					watch.Add(1)
-					if r.Header.Get("Cookie") != "test=1" || r.UserAgent() != "browser" {
+					if r.Header.Get("Cookie") != session.cookie || r.UserAgent() != "browser" {
 						t.Error("wrong web session")
 					}
 					return fixture(r, "text/html", mobilePlaceholder+`<script nonce="two">var ytInitialPlayerResponse = `+test.watch+`;</script>`), nil
@@ -198,11 +202,11 @@ func TestStreamHDDiscovery(t *testing.T) {
 				}
 			})
 			var opts playbackOptions
-			local, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{snapshot: lowOnly, agent: "browser", cookie: "test=1"}, &opts)
+			local, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, session, &opts)
 			if err != nil || !opts.Search || opts.search == nil || opts.Qualities[360] != local || watch.Load() != 0 {
 				t.Fatal("missing initial SD stream", err)
 			}
-			update := opts.search()
+			update := opts.search(session)
 			if watch.Load() != 1 || (api.Load() == 1) != (test.public != "") || hasHD(update.Qualities) != test.wantHD || update.Qualities[360] != "" {
 				t.Fatal(update, watch.Load(), api.Load())
 			}
@@ -222,5 +226,115 @@ func TestStreamHDDiscovery(t *testing.T) {
 				t.Fatal("lost original playback")
 			}
 		})
+	}
+}
+
+func TestStreamWebSessionHD(t *testing.T) {
+	const hdManifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n720.m3u8\n"
+	const missingURL = `{"videoDetails":{"videoId":"abcdefghI_0"},"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"height":1080,"mimeType":"video/mp4; codecs=avc1"}]}}`
+	for _, tc := range []struct {
+		name, live, mobile, desktop, note string
+	}{
+		{"late-player", sampleStream, "", "", ""},
+		{"mobile-session", lowOnly, sampleStream, "", ""},
+		{"desktop-session", lowOnly, lowOnly, sampleStream, ""},
+		{"desktop-denied", lowOnly, lowOnly, verificationReply, "桌面观看页：高清查询需要"},
+		{"mobile-denied", lowOnly, verificationReply, "", "观看页：高清查询需要"},
+		{"live-denied", verificationReply, "", "", "当前页面：高清查询需要"},
+		{"missing-hd-urls", lowOnly, missingURL, lowOnly, "没有提供可直接播放的高清地址"},
+		{"sd-only", lowOnly, lowOnly, lowOnly, "只提供了标清"},
+		{"session-cleared", "", "", "", "会话已变化"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			mobile, desktop := 0, 0
+			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.UserAgent() != "webview" || r.Method != "GET" {
+					t.Errorf("unexpected client or method: %s", r.Method)
+				}
+				if r.URL.Path != "/watch" && r.Header.Get("Cookie") != "" {
+					t.Error("cookie on media request")
+				}
+				switch r.URL.Host + r.URL.Path {
+				case "r1.googlevideo.com/low":
+					return fixture(r, "video/mp4", "0000ftypisomlow"), nil
+				case "m.youtube.com/watch", "www.youtube.com/watch":
+					if r.URL.Query().Get("v") != sampleID {
+						t.Error("wrong video")
+					}
+					response := tc.mobile
+					if r.URL.Host == "m.youtube.com" {
+						mobile++
+						if r.Header.Get("Cookie") != "m=fresh" || r.URL.Query().Has("app") {
+							t.Error("wrong mobile request")
+						}
+					} else {
+						desktop++
+						if r.Header.Get("Cookie") != "www=fresh" || r.URL.Query().Get("app") != "desktop" {
+							t.Error("wrong desktop request")
+						}
+						response = tc.desktop
+					}
+					if response == "" {
+						t.Error("unexpected followup request")
+					}
+					return fixture(r, "text/html", mobilePlaceholder+`<script>var ytInitialPlayerResponse = `+response+`;</script>`), nil
+				case "manifest.googlevideo.com/master/index.m3u8":
+					return fixture(r, "application/x-mpegurl", hdManifest), nil
+				default:
+					t.Errorf("unexpected API or host: %s", r.URL.Path)
+					return nil, errStream
+				}
+			})
+			var opts playbackOptions
+			first := youtubeSession{agent: "webview", cookie: "www=stale", mobileCookie: "m=stale", snapshot: lowOnly}
+			low, err := preparePlayback(ctx, tr, "https://m.youtube.com/watch?v="+sampleID, first, &opts)
+			if err != nil || opts.search == nil {
+				t.Fatal(err)
+			}
+			current := youtubeSession{cookie: "www=fresh", mobileCookie: "m=fresh", snapshot: tc.live}
+			if tc.name == "session-cleared" {
+				current = youtubeSession{}
+			}
+			update := opts.search(current)
+			if (mobile == 1) != (tc.mobile != "") || (desktop == 1) != (tc.desktop != "") {
+				t.Fatalf("watch requests: mobile %d desktop %d", mobile, desktop)
+			}
+			if tc.note != "" {
+				if !strings.Contains(update.Note, tc.note) || len(update.Qualities) > 0 {
+					t.Fatal(update)
+				}
+			} else if url := update.Qualities[720]; url == "" || !strings.Contains(playGet(t, url, "", 200), "1280x720") {
+				t.Fatal(update)
+			}
+			if !strings.HasSuffix(playGet(t, low, "", 200), "low") {
+				t.Fatal("SD playback changed")
+			}
+		})
+	}
+}
+
+func TestStreamSignedInWithoutWatchCookies(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "r1.googlevideo.com" || r.URL.Path != "/low" {
+			t.Errorf("unexpected anonymous request: %s", r.URL.Path)
+			return nil, errStream
+		}
+		return fixture(r, "video/mp4", "0000ftypisomlow"), nil
+	})
+	signed := strings.Replace(lowOnly, `{"videoDetails"`, `{"webSignedIn":true,"videoDetails"`, 1)
+	for _, snapshots := range [][2]string{{signed, lowOnly}, {lowOnly, signed}} {
+		var opts playbackOptions
+		_, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{snapshot: snapshots[0]}, &opts)
+		if err != nil || opts.search == nil {
+			t.Fatal(err)
+		}
+		update := opts.search(youtubeSession{snapshot: snapshots[1]})
+		if !strings.Contains(update.Note, "未获得观看页会话") {
+			t.Fatal(update.Note)
+		}
 	}
 }

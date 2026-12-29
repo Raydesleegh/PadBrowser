@@ -56,6 +56,7 @@ func youtubeMediaURL(u *url.URL) bool {
 }
 
 type playerData struct {
+	WebSignedIn       bool
 	VideoDetails      struct{ VideoID string }
 	PlayabilityStatus struct{ Status, Reason string }
 	StreamingData     struct {
@@ -188,7 +189,10 @@ var (
 
 type youtubeSession struct {
 	cookie, mobileCookie, agent, snapshot string
+	mobile                                bool
 }
+
+func (s youtubeSession) hasCookies() bool { return s.cookie != "" || s.mobileCookie != "" }
 
 // A 429 alone indicates throttling, not necessarily an account problem.
 func readPlayerResponse(res *http.Response) ([]byte, error) {
@@ -244,14 +248,23 @@ func watchRedirect(from *url.URL, res *http.Response, id string) *url.URL {
 }
 
 func watchPlayer(ctx context.Context, tr http.RoundTripper, id string, session youtubeSession) ([]byte, error) {
+	return watchPage(ctx, tr, id, session, false)
+}
+
+func watchPage(ctx context.Context, tr http.RoundTripper, id string, session youtubeSession, desktop bool) ([]byte, error) {
 	if !videoID.MatchString(id) || tr == nil {
 		return nil, errVideoFormat
 	}
 	host := "www.youtube.com"
-	if session.cookie == "" && session.mobileCookie != "" {
+	if session.mobileCookie != "" && (session.cookie == "" || session.mobile && !desktop) {
 		host = "m.youtube.com"
 	}
 	u := &url.URL{Scheme: "https", Host: host, Path: "/watch", RawQuery: "v=" + id}
+	if desktop {
+		// Request the desktop presentation of the same watch page. The
+		// browser UA and per-host session rules do not change.
+		u.RawQuery += "&app=desktop"
+	}
 	for hops := 0; ; hops++ {
 		// Rebuild each request. Never forward a previous host's Cookie header.
 		page, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
@@ -326,6 +339,9 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 		}
 		var player playerData
 		sources, err := player.sources(data, id)
+		if player.WebSignedIn {
+			p.webSignedIn = true
+		}
 		if err != nil {
 			return videoSource{}, err
 		}
@@ -374,7 +390,7 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 			return src, session.agent, err
 		}
 	}
-	if session.snapshot == "" && session.cookie == "" && session.mobileCookie == "" {
+	if session.snapshot == "" && !session.hasCookies() {
 		p.guestChecked = true
 		data, err := guestPlayer(ctx, client, id)
 		src, err := lookup(data, err, iosUA)

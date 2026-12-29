@@ -34,7 +34,7 @@ var current *session
 var serialID uint64
 var webIDs = map[uint64]bool{}
 var pending = map[uint64]context.CancelFunc{}
-var hdSearches = map[uint64]func() qualityUpdate{}
+var hdSearches = map[uint64]func(youtubeSession) qualityUpdate{}
 
 //export PBConfigure
 func PBConfigure(uri *C.char) *C.char {
@@ -282,7 +282,7 @@ func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapsh
 }
 
 //export PBFindHD
-func PBFindHD(n C.ulonglong) *C.char {
+func PBFindHD(n C.ulonglong, cookie, mobileCookie, snapshot *C.char) *C.char {
 	guard.Lock()
 	search := hdSearches[uint64(n)]
 	delete(hdSearches, uint64(n))
@@ -290,6 +290,7 @@ func PBFindHD(n C.ulonglong) *C.char {
 	if search == nil {
 		return nil
 	}
-	data, _ := json.Marshal(search())
+	session := youtubeSession{cookie: C.GoString(cookie), mobileCookie: C.GoString(mobileCookie), snapshot: C.GoString(snapshot)}
+	data, _ := json.Marshal(search(session))
 	return C.CString(string(data))
 }
