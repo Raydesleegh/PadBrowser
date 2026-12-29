@@ -367,7 +367,7 @@ func TestStreamSafariSixRenditions(t *testing.T) {
 	for i, h := range levels {
 		fmt.Fprintf(&master, "#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=\"avc1.4d401f,mp4a.40.2\",RESOLUTION=%dx%d\nhttps://manifest.googlevideo.com/%d.m3u8\n", h*2000, widths[i], h, h)
 	}
-	var requests atomic.Int32
+	var requests, forbidden atomic.Int32
 	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/watch" && r.Header.Get("Cookie") != "" {
 			t.Error("cookie on media request")
@@ -390,6 +390,21 @@ func TestStreamSafariSixRenditions(t *testing.T) {
 				t.Error("wrong master profile")
 			}
 			return fixture(r, "application/x-mpegurl", master.String()), nil
+		case "manifest.googlevideo.com/720.m3u8", "manifest.googlevideo.com/240.m3u8":
+			return fixture(r, "application/x-mpegurl", "#EXTM3U\n#EXTINF:3.003,\nstart.ts\n#EXTINF:3.003,\nhttps://r2.googlevideo.com/denied.ts\n#EXT-X-ENDLIST\n"), nil
+		case "r2.googlevideo.com/denied.ts":
+			forbidden.Add(1)
+			if r.Method != "GET" || r.UserAgent() != desktopSafariUA {
+				t.Error("wrong segment probe")
+			}
+			res := fixture(r, "text/plain", "private response text")
+			res.StatusCode = http.StatusForbidden
+			return res, nil
+		case "manifest.googlevideo.com/clip.ts":
+			if r.Method != "GET" || r.UserAgent() != desktopSafariUA {
+				t.Error("wrong segment profile")
+			}
+			return fixture(r, "video/MP2T", "G"+strings.Repeat("-", 187)), nil
 		case "manifest.googlevideo.com/1080.m3u8":
 			if r.UserAgent() != desktopSafariUA {
 				t.Error("wrong rendition profile")
@@ -415,6 +430,30 @@ func TestStreamSafariSixRenditions(t *testing.T) {
 			t.Errorf("missing %dp", h)
 		}
 	}
+	if opts.check == nil {
+		t.Fatal("no quality check")
+	}
+	for _, h := range []int{720, 240} {
+		err := opts.check(h, 3.5)
+		if err == nil || !strings.Contains(err.Error(), "视频分片（HTTP 403）") || strings.Contains(err.Error(), "private") {
+			t.Fatalf("%dp: %v", h, err)
+		}
+		if !strings.HasSuffix(playGet(t, low, "", 200), "low") {
+			t.Fatal("checking blocked rendition interrupted original stream")
+		}
+	}
+	if forbidden.Load() != 2 {
+		t.Fatal("retried denied segment")
+	}
+	if err := opts.check(1080, 1.0); err != nil {
+		t.Fatal(err)
+	}
+	if err := opts.check(360, 1.0); err != nil {
+		t.Fatal(err)
+	}
+	if err := opts.check(999, 1.0); err == nil {
+		t.Fatal("accepted unregistered height")
+	}
 	selected := playGet(t, update.Qualities[1080], "", 200)
 	if requests.Load() != 1 || strings.Count(selected, "#EXT-X-STREAM-INF:") != 1 || !strings.Contains(selected, "1920x1080") || strings.Contains(selected, "googlevideo") {
 		t.Fatal("bad cached master", selected, requests.Load())
@@ -426,5 +465,52 @@ func TestStreamSafariSixRenditions(t *testing.T) {
 	}
 	if !strings.HasSuffix(playGet(t, low, "", 200), "low") {
 		t.Fatal("lost SD fallback")
+	}
+}
+
+func TestQualitySegmentPosition(t *testing.T) {
+	playlist := []byte("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:3.003,\nfirst.ts\n#EXTINF:1.125,\nsecond.ts\n#EXTINF:5.500,\nlast.ts\n#EXT-X-ENDLIST\n")
+	for at, want := range map[float64]string{0: "first.ts", 3: "first.ts", 3.003: "second.ts", 4.12: "second.ts", 4.13: "last.ts", 30: "last.ts"} {
+		if got := segmentAt(playlist, at); got != want {
+			t.Errorf("at %v: %s != %s", at, got, want)
+		}
+	}
+}
+
+func TestStreamQualityCheckFailures(t *testing.T) {
+	for _, tc := range []struct{ kind, body string }{
+		{"text/html", strings.Repeat("<html>", 120)},
+		{"video/mp2t", ""},
+		{"video/mp2t", strings.Repeat("bad", 120)},
+		{"application/octet-stream", strings.Repeat("#EXTM3U\n", 120)},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/master/index.m3u8":
+				return fixture(r, "application/vnd.apple.mpegurl", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8\n"), nil
+			case "/master/720.m3u8":
+				return fixture(r, "application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:3,\nvideo.ts\n#EXT-X-ENDLIST\n"), nil
+			case "/master/video.ts":
+				return fixture(r, tc.kind, tc.body), nil
+			default:
+				t.Error("unexpected request")
+				return nil, errStream
+			}
+		})
+		var options playbackOptions
+		_, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{snapshot: sampleStream}, &options)
+		if err != nil || options.check == nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if err = options.check(720, 0); err == nil {
+			cancel()
+			t.Fatal("invalid segment accepted")
+		}
+		cancel()
+		if err = options.check(720, 0); err == nil {
+			t.Fatal("cancelled playback accepted")
+		}
 	}
 }

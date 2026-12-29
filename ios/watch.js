@@ -6,6 +6,17 @@
         new URL(location.href).searchParams.get('v') !== id) return 'changed';
     var player = document.getElementById('movie_player');
     var video = document.querySelector('#movie_player video, #player video, video.html5-main-video, ytm-player video');
+    if (action === 'pageLevels') {
+        if (!window.__padMedia || !player || !player.getPlayerResponse) return '';
+        var response = player.getPlayerResponse();
+        if (!response || !response.videoDetails || response.videoDetails.videoId !== id ||
+            !response.playabilityStatus || response.playabilityStatus.status !== 'OK') return '';
+        var tracks = (response.streamingData || {}).adaptiveFormats || [];
+        if (!tracks.some(function(f){return f && /mp4a\.40\.2/.test(f.mimeType);})) return '';
+        return [144,240,360,480,720,1080].filter(function(h){
+            return tracks.some(function(f){return f && f.height === h && /avc1/.test(f.mimeType);});
+        }).join(',');
+    }
     if (action === 'snapshot') {
         var info;
         try { info = player && player.getPlayerResponse && player.getPlayerResponse(); } catch (_) {}

@@ -26,7 +26,10 @@ var script []byte
 //go:embed youtube.js
 var youtubeTaps []byte
 
-var youtubeAdapter = append(append([]byte(nil), youtubeTaps...), script...)
+//go:embed webmedia.js
+var webMediaScript []byte
+
+var youtubeAdapter = append(append(append([]byte(nil), youtubeTaps...), webMediaScript...), script...)
 
 const socketPath = "/.padbrowser/socket/"
 
@@ -88,6 +91,9 @@ func socketReply(code int, value any) (response, []byte) {
 }
 func socketRequest(ctx context.Context, tr http.RoundTripper, r *http.Request, body []byte) (response, []byte) {
 	op := strings.TrimPrefix(r.URL.Path, socketPath)
+	if op == "media" {
+		return webMediaRequest(r, body)
+	}
 	if op == "adapter.js" && r.Method == "GET" {
 		adapter := script
 		if youtubeHost(filterHost(r.URL)) {

@@ -10,8 +10,10 @@ import (
 
 // Only session-local URLs cross the native bridge. Build once before serving.
 type playbackOptions struct {
+	web       *webInput
 	Search    bool `json:"search,omitempty"`
 	search    func(youtubeSession) qualityUpdate
+	check     func(int, float64) error
 	Backup    string         `json:"backup"`
 	Qualities map[int]string `json:"qualities"`
 }

@@ -34,7 +34,7 @@ var current *session
 var serialID uint64
 var webIDs = map[uint64]bool{}
 var pending = map[uint64]context.CancelFunc{}
-var hdSearches = map[uint64]func(youtubeSession) qualityUpdate{}
+var playbackControls = map[uint64]playbackOptions{}
 
 //export PBConfigure
 func PBConfigure(uri *C.char) *C.char {
@@ -53,7 +53,7 @@ func PBConfigure(uri *C.char) *C.char {
 			cancel()
 		}
 		delete(pending, n)
-		delete(hdSearches, n)
+		delete(playbackControls, n)
 		delete(webIDs, n)
 	}
 	old := current
@@ -80,7 +80,7 @@ func PBCancel(n C.ulonglong) {
 	guard.Lock()
 	cancel := pending[uint64(n)]
 	delete(pending, uint64(n))
-	delete(hdSearches, uint64(n))
+	delete(playbackControls, uint64(n))
 	delete(webIDs, uint64(n))
 	guard.Unlock()
 	if cancel != nil {
@@ -114,7 +114,7 @@ func PBClearWeb() {
 			cancel()
 		}
 		delete(pending, n)
-		delete(hdSearches, n)
+		delete(playbackControls, n)
 		delete(webIDs, n)
 	}
 	guard.Unlock()
@@ -269,10 +269,10 @@ func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapsh
 		PBCancel(n)
 		return C.CString(err.Error())
 	}
-	if options.search != nil {
+	if options.check != nil {
 		guard.Lock()
 		if _, active := pending[uint64(n)]; active {
-			hdSearches[uint64(n)] = options.search
+			playbackControls[uint64(n)] = options
 		}
 		guard.Unlock()
 	}
@@ -284,8 +284,12 @@ func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapsh
 //export PBFindHD
 func PBFindHD(n C.ulonglong, cookie, mobileCookie, snapshot *C.char) *C.char {
 	guard.Lock()
-	search := hdSearches[uint64(n)]
-	delete(hdSearches, uint64(n))
+	controls := playbackControls[uint64(n)]
+	search := controls.search
+	if search != nil {
+		controls.search = nil
+		playbackControls[uint64(n)] = controls
+	}
 	guard.Unlock()
 	if search == nil {
 		return nil
@@ -293,4 +297,50 @@ func PBFindHD(n C.ulonglong, cookie, mobileCookie, snapshot *C.char) *C.char {
 	session := youtubeSession{cookie: C.GoString(cookie), mobileCookie: C.GoString(mobileCookie), snapshot: C.GoString(snapshot)}
 	data, _ := json.Marshal(search(session))
 	return C.CString(string(data))
+}
+
+//export PBCheckQuality
+func PBCheckQuality(n C.ulonglong, height C.int, seconds C.double) *C.char {
+	guard.Lock()
+	check := playbackControls[uint64(n)].check
+	guard.Unlock()
+	if check == nil {
+		return C.CString("播放已结束")
+	}
+	if err := check(int(height), float64(seconds)); err != nil {
+		return C.CString(err.Error())
+	}
+	return nil
+}
+
+func currentWeb(n C.ulonglong) *webInput {
+	guard.Lock()
+	defer guard.Unlock()
+	return playbackControls[uint64(n)].web
+}
+
+//export PBWebBegin
+func PBWebBegin(n C.ulonglong, height C.int) *C.char {
+	if s := currentWeb(n); s != nil {
+		if target := s.begin(int(height)); target != nil {
+			data, _ := json.Marshal(target)
+			return C.CString(string(data))
+		}
+	}
+	return nil
+}
+
+//export PBWebClock
+func PBWebClock(n C.ulonglong, seconds C.double) C.double {
+	if s := currentWeb(n); s != nil {
+		return C.double(s.clock(float64(seconds)))
+	}
+	return -2
+}
+
+//export PBWebStop
+func PBWebStop(n C.ulonglong) {
+	if s := currentWeb(n); s != nil {
+		s.close()
+	}
 }

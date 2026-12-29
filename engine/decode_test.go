@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -59,4 +60,46 @@ func TestStreamDecode(t *testing.T) {
 		}
 		t.Logf("%s: %s decoded frames", file, want)
 	}
+
+	// Exercise the same fixed HLS route as a 360p -> 720p manual switch.
+	// Synthetic media only; no browser session or external media requests.
+	run("ffmpeg", "-v", "error", "-i", "clip.mp4", "-vf", "scale=1280:720", "-c:v", "libx264", "-g", "10", "-sc_threshold", "0", "-c:a", "copy", "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", "hd.m3u8")
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/low":
+			return fixture(r, "video/mp4", "0000ftypisomlow"), nil
+		case "/watch":
+			return fixture(r, "text/html", "<script>var ytInitialPlayerResponse = "+sampleStream+";</script>"), nil
+		case "/master/index.m3u8":
+			return fixture(r, "application/x-mpegurl", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f,mp4a.40.2\"\nhd.m3u8\n"), nil
+		case "/master/hd.m3u8", "/master/hd0.ts", "/master/hd1.ts", "/master/hd2.ts":
+			body, err := os.ReadFile(filepath.Join(dir, filepath.Base(r.URL.Path)))
+			if err != nil {
+				return nil, err
+			}
+			kind := "video/mp2t"
+			if strings.HasSuffix(r.URL.Path, "m3u8") {
+				kind = "application/vnd.apple.mpegurl"
+			}
+			return fixture(r, kind, string(body)), nil
+		default:
+			t.Errorf("unexpected resource %s", r.URL.Path)
+			return nil, errStream
+		}
+	})
+	var opts playbackOptions
+	session := youtubeSession{snapshot: lowOnly, cookie: "test=1"}
+	_, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, session, &opts)
+	if err != nil || opts.search == nil || opts.check == nil {
+		t.Fatal("missing playback controls", err)
+	}
+	update := opts.search(session)
+	if err := opts.check(720, 1.5); err != nil {
+		t.Fatal(err)
+	}
+	streams := run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,height,nb_read_frames", "-of", "csv=p=0", update.Qualities[720])
+	if !strings.Contains(streams, "h264,720,30") || !strings.Contains(streams, "aac,") || strings.Contains(streams, "N/A") {
+		t.Fatalf("missing decoded HLS video or audio: %s", streams)
+	}
+	t.Logf("validated 720p HLS: %s", streams)
 }

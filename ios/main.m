@@ -100,8 +100,14 @@ static char PlaybackStatus;
 @property (nonatomic, copy) NSDictionary<NSNumber *, NSURL *> *qualityURLs;
 @property (nonatomic, strong) NSNumber *quality, *pendingQuality;
 @property (nonatomic) CMTime resumeTime;
-@property (nonatomic) BOOL resumePlaying, needsHDSearch;
+@property (nonatomic) BOOL resumePlaying, needsHDSearch, positioningQuality;
 @property (nonatomic, copy) NSString *qualityNote;
+@property (nonatomic, copy) NSString *pageMediaKey;
+@property (nonatomic, strong) NSURL *pageMediaURL;
+@property (nonatomic, strong) NSNumber *pageMediaHeight, *queuedPageHeight;
+@property (nonatomic, strong) NSTimer *pageMediaTimer;
+@property (nonatomic) double pageBase, pageTarget, pageDeadline;
+@property (nonatomic) BOOL playingPageMedia;
 @property (nonatomic, weak) UIAlertController *qualitySheet;
 @property (nonatomic) unsigned long long playbackID;
 @property (nonatomic, strong) NSURL *verificationVideo;
@@ -385,8 +391,21 @@ static char PlaybackStatus;
     if (!self.address.editing && [r.URL isEqual:r.mainDocumentURL]) self.address.text = r.URL.absoluteString;
     return YES;
 }
+- (void)installPageMedia:(UIWebView *)view {
+    // Normally installed by the document-start adapter. Also supply the
+    // bundled copy on watch pages if the adapter did not load.
+    if (view != self.web || !self.watchID || self.pageMediaKey) return;
+    static NSString *media;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [NSBundle.mainBundle pathForResource:@"webmedia" ofType:@"js"];
+        media = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    });
+    if (media.length) [view stringByEvaluatingJavaScriptFromString:media];
+}
 - (void)webViewDidStartLoad:(UIWebView *)view {
     if (view != self.web) return;
+    if (self.waitingForPage) [self installPageMedia:view];
     if (!self.playbackID) self.status.text = @"正在请求网页…";
     [self updateButtons];
 }
@@ -403,6 +422,7 @@ static char PlaybackStatus;
             taps = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
         });
         if (taps.length) [view stringByEvaluatingJavaScriptFromString:taps];
+        [self installPageMedia:view];
     }
     if (!view.loading && host.length) {
         PBTab *tab = [self tabFor:view];
@@ -815,6 +835,11 @@ static char PlaybackStatus;
 }
 - (void)findHD {
     self.needsHDSearch = NO;
+    NSArray *pageLevels = [[self watchScript:@"pageLevels"] componentsSeparatedByString:@","];
+    if ([pageLevels containsObject:@"720"] || [pageLevels containsObject:@"1080"]) {
+        self.status.text = @"网页高清可用 · 点「画质」选择";
+        return;
+    }
     self.qualityNote = @"正在查找高清画质…";
     unsigned long long ticket = self.playbackID;
     // The site can finish populating its player after our initial snapshot.
@@ -830,6 +855,7 @@ static char PlaybackStatus;
             NSUInteger before = self.qualityURLs.count;
             [self mergeQualities:update[@"qualities"]];
             BOOL found = self.qualityURLs.count > before;
+            if (self.pageMediaKey) return;
             self.qualityNote = found ? nil : (update[@"note"] ?: @"未找到更多画质");
             if (found && !self.pendingQuality) self.status.text = @"已找到高清画质 · 点「画质」选择";
             if (self.qualitySheet) {
@@ -851,11 +877,17 @@ static char PlaybackStatus;
     CGSize size = item.presentationSize;
     NSString *note = size.width > 0 && size.height > 0 ?
         [NSString stringWithFormat:@"当前画面 %.0f × %.0f",size.width,size.height] : @"";
+    NSString *available = [self watchScript:@"pageLevels"];
     if (self.qualityNote) note = [note stringByAppendingFormat:@"\n%@",self.qualityNote];
+    else if (available.length) note = [note stringByAppendingString:@"\n网页双轨 · iPad 本机播放"];
     else if (self.qualityURLs.count <= 1) note = [note stringByAppendingString:@"  暂无可手动选择的画质"];
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"播放画质" message:note
         preferredStyle:UIAlertControllerStyleActionSheet];
     NSMutableArray *heights = [self.qualityURLs.allKeys mutableCopy];
+    for (NSString *level in [available componentsSeparatedByString:@","]) {
+        NSNumber *h = @(level.integerValue);
+        if ([@[@144,@240,@360,@480,@720,@1080] containsObject:h] && ![heights containsObject:h]) [heights addObject:h];
+    }
     [heights removeObject:@0];
     [heights sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b){return [b compare:a];}];
     [heights insertObject:@0 atIndex:0];
@@ -869,46 +901,210 @@ static char PlaybackStatus;
     self.qualitySheet = sheet;
     [self presentSheet:sheet from:self.qualityButton];
 }
+// Drive the site's clear MediaSource implementation with the AVPlayer clock.
+// Commands contain no credentials, media URLs or script text from the page.
+- (NSString *)pageCommand:(NSString *)op seconds:(double)seconds paused:(BOOL)paused {
+    if (!self.pageMediaKey || !self.watchID) return nil;
+    NSArray *args = @[op,self.pageMediaKey,self.pageMediaHeight,@(seconds),@(paused)];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return [self.web stringByEvaluatingJavaScriptFromString:[NSString stringWithFormat:
+        @"window.__padMedia && window.__padMedia.apply(null,%@)",json]];
+}
+- (double)mediaPosition {
+    CMTime now = self.streamScreen.player.currentTime;
+    double seconds = CMTIME_IS_NUMERIC(now) ? CMTimeGetSeconds(now) : 0;
+    return MAX(0,seconds + (self.playingPageMedia ? self.pageBase : 0));
+}
+- (void)stopPageMedia {
+    [self.pageMediaTimer invalidate]; self.pageMediaTimer = nil;
+    [self pageCommand:@"stop" seconds:0 paused:YES];
+    PBWebStop(self.playbackID);
+    self.pageMediaURL = nil; self.pageMediaKey = nil;
+    self.pageMediaHeight = nil; self.playingPageMedia = NO;
+}
+- (void)pageMediaTick:(NSTimer *)timer {
+    if (timer != self.pageMediaTimer || !self.playbackID) return;
+    AVPlayer *player = self.streamScreen.player;
+    double now = self.playingPageMedia ? [self mediaPosition] : self.pageTarget;
+    BOOL paused = self.playingPageMedia && player.timeControlStatus == AVPlayerTimeControlStatusPaused;
+    double first = PBWebClock(self.playbackID, self.playingPageMedia ? now : -1);
+    NSString *result = [self pageCommand:@"clock" seconds:now paused:paused];
+    if (first < -1 || ![result isEqual:@"ok"] || (!self.playingPageMedia && CACurrentMediaTime() > self.pageDeadline)) {
+        BOOL restore = self.playingPageMedia;
+        NSString *reason = first == -3 ? @"网页返回了其他分辨率" :
+            (first == -2 ? @"系统播放器不支持网页返回的分片" : @"网页未能交付完整的视频和音轨");
+        if (restore) {
+            self.resumeTime = CMTimeMakeWithSeconds(now,600); self.resumePlaying = !paused;
+            self.quality = @0; [self restoreQuality];
+        } else {
+            [self stopPageMedia]; self.qualityButton.enabled = YES;
+        }
+        self.qualityNote = reason; self.status.text = reason;
+        return;
+    }
+    if (self.playingPageMedia || first < 0) return;
+    double livePosition = [self mediaPosition];
+    if (livePosition >= self.pageTarget && livePosition - self.pageTarget < 5) self.pageTarget = livePosition;
+    self.resumePlaying = player.timeControlStatus != AVPlayerTimeControlStatusPaused;
+    self.resumeTime = CMTimeMakeWithSeconds(self.pageTarget,600);
+    self.pageBase = first; self.playingPageMedia = YES;
+    self.pendingQuality = self.pageMediaHeight;
+    self.qualityNote = nil;
+    [player pause];
+    [self replaceStreamItem:self.pageMediaURL];
+}
+- (BOOL)startPageMedia:(NSNumber *)height {
+    double position = [self mediaPosition];
+    if (self.pageMediaKey) {
+        // There is one website player. Re-anchor the native timeline on
+        // the original stream before requesting another pair of tracks.
+        self.qualityButton.enabled = NO;
+        self.queuedPageHeight = height;
+        self.resumeTime = CMTimeMakeWithSeconds(position,600);
+        self.resumePlaying = self.streamScreen.player.timeControlStatus != AVPlayerTimeControlStatusPaused;
+        [self stopPageMedia];
+        self.quality = @0; self.pendingQuality = @0;
+        [self.streamScreen.player pause];
+        [self replaceStreamItem:self.qualityURLs[@0]];
+        return YES;
+    }
+    char *raw = PBWebBegin(self.playbackID,height.intValue);
+    if (!raw) return NO;
+    NSData *data = [NSData dataWithBytesNoCopy:raw length:strlen(raw) freeWhenDone:YES];
+    NSDictionary *endpoint = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    self.pageMediaKey = endpoint[@"key"]; self.pageMediaURL = [NSURL URLWithString:endpoint[@"url"]];
+    self.pageMediaHeight = height; self.pageTarget = position;
+    if (![[self pageCommand:@"start" seconds:position paused:NO] isEqual:@"started"]) {
+        [self stopPageMedia]; return NO;
+    }
+    self.qualityButton.enabled = NO;
+    self.status.text = [NSString stringWithFormat:@"正在加载网页 %@p 视频及音轨…",height];
+    self.pageDeadline = CACurrentMediaTime() + 25;
+    self.pageMediaTimer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(pageMediaTick:) userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:self.pageMediaTimer forMode:NSRunLoopCommonModes];
+    return YES;
+}
 - (void)replaceStreamItem:(NSURL *)url {
     AVPlayer *player = self.streamScreen.player;
     [player.currentItem removeObserver:self forKeyPath:@"status" context:&PlaybackStatus];
     AVPlayerItem *next = [AVPlayerItem playerItemWithURL:url];
+    if (self.playingPageMedia) next.preferredForwardBufferDuration = 6;
     [player replaceCurrentItemWithPlayerItem:next];
+    self.positioningQuality = NO;
     [next addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial|NSKeyValueObservingOptionNew context:&PlaybackStatus];
+    if (self.pendingQuality && ![self.pendingQuality isEqual:self.quality]) {
+        // Cover a stuck load, seek, or a running timeline without a first frame.
+        __weak AVPlayerItem *expected = next;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 18 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (self.pendingQuality && expected && self.streamScreen.player.currentItem == expected) [self restoreQuality];
+        });
+    }
 }
 - (void)switchQuality:(NSNumber *)height {
     AVPlayer *player = self.streamScreen.player;
     NSURL *url = self.qualityURLs[height];
-    if (!url || self.pendingQuality || player.currentItem.status != AVPlayerItemStatusReadyToPlay) return;
-    if ([url isEqual:self.qualityURLs[self.quality]]) {
+    if (self.pendingQuality || !self.qualityButton.enabled || player.currentItem.status != AVPlayerItemStatusReadyToPlay) return;
+    if (!self.playingPageMedia && [url isEqual:self.qualityURLs[self.quality]]) {
         self.quality = height; [self updateQualityTitle]; return;
     }
-    self.pendingQuality = height; self.qualityButton.enabled = NO;
-    self.resumePlaying = player.timeControlStatus != AVPlayerTimeControlStatusPaused;
-    // Live manifests have no stable VOD timeline. Join at their default position.
-    self.resumeTime = CMTIME_IS_NUMERIC(player.currentItem.duration) ? player.currentTime : kCMTimeInvalid;
-    [player pause];
-    self.status.text = @"正在切换画质…";
-    [self replaceStreamItem:url];
+    // Prefer the website's own playback pipeline for AVC + AAC. Some VODs
+    // offer these tracks to MediaSource but only 360p via direct MP4.
+    NSArray *pageLevels = [[self watchScript:@"pageLevels"] componentsSeparatedByString:@","];
+    if (height.integerValue && (!url || height.integerValue != 360) &&
+        [pageLevels containsObject:height.stringValue] && [self startPageMedia:height]) return;
+    if (!url) { self.status.text = @"网页播放器尚未就绪，请刷新观看页"; return; }
+    // A master can list HD even though its media requests are denied. Keep
+    // the current item playing while the relay checks the selected segment.
+    AVPlayerItem *original = player.currentItem;
+    unsigned long long ticket = self.playbackID;
+    CMTime position = player.currentTime;
+    double seconds = CMTIME_IS_NUMERIC(position) ? CMTimeGetSeconds(position) : 0;
+    self.qualityButton.enabled = NO;
+    self.status.text = @"正在检查所选画质的视频分片…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *raw = PBCheckQuality(ticket, height.intValue, seconds);
+        NSString *failure = raw ? [NSString stringWithUTF8String:raw] : nil;
+        free(raw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ticket != self.playbackID || original != self.streamScreen.player.currentItem) return;
+            if (failure) {
+                self.qualityNote = [NSString stringWithFormat:@"%@：%@，已保留原画质。",[self qualityName:height],failure];
+                self.status.text = self.qualityNote;
+                self.qualityButton.enabled = YES;
+                return;
+            }
+            // Re-sample after the network check; the user may have paused or scrubbed.
+            self.qualityNote = nil;
+            self.pendingQuality = height;
+            self.resumePlaying = player.timeControlStatus != AVPlayerTimeControlStatusPaused;
+            self.resumeTime = self.playingPageMedia ? CMTimeMakeWithSeconds([self mediaPosition],600) :
+                (CMTIME_IS_NUMERIC(original.duration) ? player.currentTime : kCMTimeInvalid);
+            if (self.pageMediaKey) {
+                [self stopPageMedia];
+                // The previous page URL has been invalidated. Do not restore
+                // the remote HLS URL that merely shares its numeric label.
+                if (height.integerValue != 0) self.quality = @0;
+            }
+            [player pause];
+            self.status.text = @"正在切换画质…";
+            [self replaceStreamItem:url];
+        });
+    });
+}
+- (void)restoreQuality {
+    if (self.pageMediaKey) [self stopPageMedia];
+    if (!self.qualityURLs[self.quality]) self.quality = @0;
+    self.pendingQuality = self.quality;
+    self.qualityNote = @"所选画质无法显示，已恢复原画质。";
+    self.status.text = @"正在恢复原画质…";
+    [self.streamScreen.player pause];
+    [self replaceStreamItem:self.qualityURLs[self.quality]];
+}
+- (void)confirmQualityFrame:(AVPlayerItem *)item {
+    if (item != self.streamScreen.player.currentItem || !self.pendingQuality) return;
+    BOOL restored = [self.pendingQuality isEqual:self.quality];
+    // ReadyToPlay can mean only that the timeline was loaded. Do not
+    // commit the new selection until AVKit has a decoded frame to show.
+    if (!restored && (!self.streamScreen.readyForDisplay || item.presentationSize.width <= 0)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{
+            [self confirmQualityFrame:item];
+        });
+        return;
+    }
+    self.quality = self.pendingQuality; self.pendingQuality = nil;
+    self.positioningQuality = NO;
+    [self updateQualityTitle];
+    self.qualityButton.enabled = !self.pageMediaKey || self.playingPageMedia;
+    if (self.queuedPageHeight) {
+        NSNumber *height = self.queuedPageHeight; self.queuedPageHeight = nil;
+        [self switchQuality:height];
+        return;
+    }
+    if (self.qualityButton.enabled) self.status.text = restored ? self.qualityNote : @"内嵌系统播放器 · 视频通过当前节点加载";
 }
 - (void)finishQualitySwitch:(AVPlayer *)player {
-    BOOL restored = [self.pendingQuality isEqual:self.quality];
-    self.quality = self.pendingQuality; self.pendingQuality = nil;
-    [self updateQualityTitle];
-    self.status.text = restored ? @"所选画质不可用，已恢复原画质" : @"内嵌系统播放器 · 视频通过当前节点加载";
+    if (self.positioningQuality) return;
+    self.positioningQuality = YES;
     AVPlayerItem *item = player.currentItem;
     BOOL resume = self.resumePlaying;
-    if (CMTIME_IS_NUMERIC(self.resumeTime) && CMTIME_IS_NUMERIC(item.duration)) {
-        [player seekToTime:self.resumeTime toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (self.streamScreen.player.currentItem != item) return;
-                self.qualityButton.enabled = YES;
-                if (resume && finished) [player play];
-            });
-        }];
+    void (^positioned)(BOOL) = ^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.streamScreen.player.currentItem != item || !self.pendingQuality) return;
+            if (resume && (finished || self.playingPageMedia)) [player play];
+            [self confirmQualityFrame:item];
+        });
+    };
+    if (self.playingPageMedia) {
+        double offset = MAX(0,self.pageTarget - self.pageBase);
+        if (offset > 0.1) [player seekToTime:CMTimeMakeWithSeconds(offset,600) completionHandler:positioned];
+        else positioned(YES);
+    } else if (CMTIME_IS_NUMERIC(self.resumeTime) && CMTIME_IS_NUMERIC(item.duration)) {
+        // Give HLS a small keyframe tolerance instead of an exact seek.
+        CMTime tolerance = CMTimeMake(1, 2);
+        [player seekToTime:self.resumeTime toleranceBefore:tolerance toleranceAfter:tolerance completionHandler:positioned];
     } else {
-        self.qualityButton.enabled = YES;
-        if (resume) [player play];
+        positioned(YES);
     }
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
@@ -925,8 +1121,13 @@ static char PlaybackStatus;
         }
         if (player.currentItem.status != AVPlayerItemStatusFailed) return;
         if (self.pendingQuality && ![self.pendingQuality isEqual:self.quality]) {
-            self.pendingQuality = self.quality;
-            [self replaceStreamItem:self.qualityURLs[self.quality]];
+            [self restoreQuality];
+            return;
+        }
+        if (self.playingPageMedia) {
+            self.resumeTime = CMTimeMakeWithSeconds([self mediaPosition],600);
+            self.quality = @0;
+            [self restoreQuality];
             return;
         }
         if (self.backupStream) {
@@ -943,6 +1144,7 @@ static char PlaybackStatus;
 }
 - (void)stopStream {
     if (!self.playbackID) return;
+    if (self.pageMediaKey) [self stopPageMedia];
     [self.streamScreen.player.currentItem removeObserver:self forKeyPath:@"status" context:&PlaybackStatus];
     [self.streamScreen.player pause];
     if (self.streamScreen.parentViewController == self) {
@@ -952,8 +1154,8 @@ static char PlaybackStatus;
         self.dockHeight.constant = 0;
     }
     self.qualityButton.hidden = YES;
-    self.needsHDSearch = NO; self.qualityNote = nil; self.qualitySheet = nil;
-    self.qualityURLs = nil; self.pendingQuality = nil; self.quality = nil;
+    self.needsHDSearch = NO; self.positioningQuality = NO; self.qualityNote = nil; self.qualitySheet = nil;
+    self.qualityURLs = nil; self.pendingQuality = nil; self.quality = nil; self.queuedPageHeight = nil;
     self.watchID = nil; self.watchURL = nil;
     self.waitingForPage = NO;
     self.backupStream = nil; self.streamScreen.player = nil; self.streamScreen = nil;

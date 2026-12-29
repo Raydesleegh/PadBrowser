@@ -24,6 +24,7 @@ import (
 // Its opaque paths identify resources registered by this playback, never a
 // client-provided destination. Only the existing node transport fetches media.
 type playback struct {
+	web                        *webInput
 	client                     *http.Client
 	youtube                    bool
 	agent, root                string
@@ -118,6 +119,12 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 	p.primary = local
 	if options != nil {
 		*options = p.options
+		if p.youtube {
+			p.web = &webInput{ctx: ctx, root: p.root + "web/"}
+			options.web = p.web
+			context.AfterFunc(ctx, p.web.close)
+			options.check = func(height int, seconds float64) error { return p.checkQuality(ctx, height, seconds) }
+		}
 		if p.youtube && !hasHD(p.options.Qualities) {
 			// Capture no cookies in a long-lived closure. The page can update
 			// its session and playback data while AVPlayer is starting.
@@ -200,6 +207,10 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if p.web != nil && strings.HasPrefix(key, p.web.root) {
+		p.web.serve(w, r, strings.TrimPrefix(key, p.web.root))
+		return
+	}
 	if track, ok := p.tracks[key]; ok {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
@@ -283,13 +294,12 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Never forward remote redirects, playlist MIME types or a disguised
 	// manifest to the native player. Stream the bytes without a file cache.
 	kind, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";")
-	switch strings.ToLower(kind) {
-	case "video/mp4", "video/mp2t", "audio/mp4", "audio/aac", "video/quicktime", "text/vtt", "application/octet-stream", "video/x-m4v":
-	case "":
-		kind = "application/octet-stream"
-	default:
+	if !allowedMediaType(kind) {
 		w.WriteHeader(502)
 		return
+	}
+	if kind == "" {
+		kind = "application/octet-stream"
 	}
 	reader := bufio.NewReader(&idleReader{Reader: res.Body, cancel: cancel, timeout: mediaIdle})
 	if r.Method == "GET" && (res.StatusCode == 200 || strings.HasPrefix(res.Header.Get("Content-Range"), "bytes 0-")) {
@@ -315,6 +325,14 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+func allowedMediaType(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "video/mp4", "video/mp2t", "audio/mp4", "audio/aac", "video/quicktime", "text/vtt", "application/octet-stream", "video/x-m4v", "":
+		return true
+	}
+	return false
 }
 
 const mediaIdle = 20 * time.Second
