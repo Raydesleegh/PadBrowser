@@ -116,6 +116,34 @@ func TestQualityMP4(t *testing.T) {
 
 const lowOnly = `{"videoDetails":{"videoId":"abcdefghI_0"},"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"url":"https://r1.googlevideo.com/low","height":360,"mimeType":"video/mp4; codecs=avc1, mp4a"}]}}`
 
+// Mobile watch pages initialize the global to null in a separate script
+// before assigning the actual response. Reproduce the ordering without
+// retaining any real user, page or media identifiers.
+const mobilePlaceholder = `<script nonce="one">var ytInitialPlayerResponse = null;//# sourceURL=bootstrap
+</script>`
+
+func TestMobilePlayerPlaceholder(t *testing.T) {
+	// A placeholder alone is not an initial response. A later successful
+	// assignment must not override an explicit refusal or mismatched ID.
+	if start, end := initialPlayerRange([]byte(mobilePlaceholder)); start != 0 || end != 0 {
+		t.Fatal("selected a null assignment")
+	}
+	denied := mobilePlaceholder + `<script>var ytInitialPlayerResponse = ` + verificationReply + `;</script>`
+	page := []byte(denied + `<script>var ytInitialPlayerResponse = ` + sampleStream + `;</script>`)
+	start, end := initialPlayerRange(page)
+	if _, err := videoSources(page[start:end], sampleID); err != errYouTubeLogin {
+		t.Fatalf("ignored first player response: %v", err)
+	}
+	// The same locator is also used during HTML filtering. Preserve the
+	// first script and the code following the player assignment byte-for-byte.
+	prefix := mobilePlaceholder + `<script nonce="two">var ytInitialPlayerResponse = `
+	suffix := `;window.test=1;</script>`
+	cleaned := string(filterPlayerHTML([]byte(prefix + sampleStream + suffix)))
+	if !strings.HasPrefix(cleaned, prefix) || !strings.HasSuffix(cleaned, suffix) || strings.Contains(cleaned, "playerAds") || !strings.Contains(cleaned, "hlsManifestUrl") {
+		t.Fatal("wrong player range")
+	}
+}
+
 func TestStreamHDDiscovery(t *testing.T) {
 	for _, test := range []struct {
 		name, watch, public string
@@ -148,7 +176,7 @@ func TestStreamHDDiscovery(t *testing.T) {
 					if r.Header.Get("Cookie") != "test=1" || r.UserAgent() != "browser" {
 						t.Error("wrong web session")
 					}
-					return fixture(r, "text/html", "<script>var ytInitialPlayerResponse = "+test.watch+";</script>"), nil
+					return fixture(r, "text/html", mobilePlaceholder+`<script nonce="two">var ytInitialPlayerResponse = `+test.watch+`;</script>`), nil
 				case "www.youtube.com/youtubei/v1/player":
 					api.Add(1)
 					if test.public == "" || r.UserAgent() != iosUA {
@@ -187,6 +215,8 @@ func TestStreamHDDiscovery(t *testing.T) {
 				}
 			} else if update.Note == "" {
 				t.Fatal("missing status")
+			} else if test.name == "login" && !strings.Contains(update.Note, "观看页：高清查询需要") || test.name == "public-denial" && !strings.Contains(update.Note, "公开播放接口：高清查询需要") {
+				t.Fatal("wrong denial source", update.Note)
 			}
 			if !strings.HasSuffix(playGet(t, local, "", 200), "low") {
 				t.Fatal("lost original playback")

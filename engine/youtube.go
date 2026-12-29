@@ -93,7 +93,10 @@ func initialPlayerRange(data []byte) (int, int) {
 		raw := z.Raw()
 		offset += len(raw)
 		if script && kind == html.TextToken {
-			if prefix := initialPlayer.Find(raw); prefix != nil {
+			// Mobile pages declare the global as null in an earlier script.
+			// Only an object can carry player data (including a login denial).
+			// Stop at the first object, even if it is not playable.
+			if prefix := initialPlayer.Find(raw); prefix != nil && len(prefix) < len(raw) && raw[len(prefix)] == '{' {
 				return offset - len(raw) + len(prefix), offset
 			}
 		}

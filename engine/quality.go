@@ -156,8 +156,10 @@ func hdFailure(err error) qualityUpdate {
 		return qualityUpdate{Note: "YouTube 限制了这次高清查询。"}
 	case errVideoRate:
 		return qualityUpdate{Note: "YouTube 暂时限制请求，请稍后重试。"}
-	case errVideoPage, errVideoFormat:
-		return qualityUpdate{Note: "未识别到匹配当前视频的高清播放信息。"}
+	case errVideoPage:
+		return qualityUpdate{Note: "观看页中没有找到播放器数据。"}
+	case errVideoFormat:
+		return qualityUpdate{Note: "播放信息格式不支持或与当前视频不匹配。"}
 	case errVideoTimeout, context.DeadlineExceeded:
 		return qualityUpdate{Note: "查询高清画质超时，仍可使用原画质。"}
 	case nil:
@@ -165,6 +167,12 @@ func hdFailure(err error) qualityUpdate {
 	default:
 		return qualityUpdate{Note: "高清查询失败，仍可使用原画质。"}
 	}
+}
+
+func hdSourceFailure(source string, err error) qualityUpdate {
+	result := hdFailure(err)
+	result.Note = source + "：" + result.Note
+	return result
 }
 
 func (p *playback) findHD(ctx context.Context, id string, session youtubeSession) qualityUpdate {
@@ -189,7 +197,7 @@ func (p *playback) findHD(ctx context.Context, id string, session youtubeSession
 		}
 		stop()
 		if err != nil {
-			return hdFailure(err)
+			return hdSourceFailure("观看页", err)
 		}
 	}
 	if extra == nil && !p.guestChecked && ctx.Err() == nil {
@@ -203,7 +211,7 @@ func (p *playback) findHD(ctx context.Context, id string, session youtubeSession
 			err = ctx.Err()
 		}
 		if err != nil {
-			return hdFailure(err)
+			return hdSourceFailure("公开播放接口", err)
 		}
 	}
 	if extra == nil || ctx.Err() != nil {
