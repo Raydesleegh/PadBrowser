@@ -15,13 +15,8 @@ import (
 	"time"
 )
 
-func TestWatchPolicy(t *testing.T) {
-	ep, err := openEndpoint()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ep.Close()
-	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), watchKey{}, watchPolicy{sampleID, ep}))
+func TestInlineWatchPlayback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "manifest.googlevideo.com" {
@@ -30,34 +25,29 @@ func TestWatchPolicy(t *testing.T) {
 			}
 			return fixture(r, "application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:3,\nclip.ts\n#EXT-X-ENDLIST\n"), nil
 		}
-		if r.Method != "GET" {
-			t.Fatal("unexpected anonymous API")
+		if r.Method != "GET" || r.URL.Path != "/watch" {
+			t.Fatal("unexpected upstream")
 		}
 		res := fixture(r, "text/html", "<html></html>")
 		res.Header.Set("Content-Security-Policy", "script-src 'self'")
 		return res, nil
 	})
-	for address, want := range map[string]bool{
-		"https://www.youtube.com/watch?v=" + sampleID: true, "https://m.youtube.com/watch?v=" + sampleID: true,
-		"http://m.youtube.com/watch?v=" + sampleID: false, "https://www.youtube.com:444/watch?v=" + sampleID: false,
-		"https://www.youtube.com/watch?v=01234567890": false, "https://example.com/watch?v=" + sampleID: false,
-		"https://www.youtube.com/signin": false, "https://www.youtube.com/watch?v=" + sampleID + "&v=01234567890": false,
-	} {
-		res, _ := fetch(ctx, tr, "GET", address, nil, nil, true)
-		if want && res.Headers["Cache-Control"] != "no-store" {
-			t.Fatal("cacheable relay document")
-		}
+	local, err := startPlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{cookie: "private=1", snapshot: sampleStream})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(playGet(t, local, "", 200), "#EXTM3U") {
+		t.Fatal("missing playlist")
+	}
+	playGet(t, local+".unknown", "", 404)
+	// Even during playback the page must not receive the relay URL or media permissions.
+	for _, host := range []string{"www.youtube.com", "m.youtube.com"} {
+		res, _ := fetch(ctx, tr, "GET", "https://"+host+"/watch?v="+sampleID, nil, nil, true)
 		csp := res.Headers["Content-Security-Policy"]
-		if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "media-src "+ep.root+";") != want || strings.Contains(csp, "media-src 'none'") == want {
-			t.Errorf("%s: %s", address, csp)
+		if !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "media-src 'none'") || strings.Contains(csp, "127.0.0.1") {
+			t.Errorf("%s: %s", host, csp)
 		}
 	}
-	session := youtubeSession{cookie: "private=1", snapshot: sampleStream, endpoint: ep}
-	local, err := startPlayback(ctx, tr, "https://youtu.be/"+sampleID, session)
-	if err != nil || !strings.HasPrefix(local, ep.root) || !strings.HasPrefix(playGet(t, local, "", 200), "#EXTM3U") {
-		t.Fatalf("wrong relay %q %v", local, err)
-	}
-	playGet(t, ep.root+"not-registered.mp4", "", 404)
 }
 
 func TestAdaptiveIndex(t *testing.T) {

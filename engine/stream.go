@@ -47,25 +47,6 @@ func (p *playback) allowed(u *url.URL) bool {
 
 var errStream = errors.New("不支持的视频地址或播放列表")
 
-// Reserve the actual port before a watch document receives its CSP. The
-// server is not started until the video and its upstreams have been checked.
-type mediaEndpoint struct {
-	net.Listener
-	root string
-}
-
-func openEndpoint() (*mediaEndpoint, error) {
-	var secret [24]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return nil, errStream
-	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, errors.New("无法启动本机播放服务")
-	}
-	return &mediaEndpoint{listener, "http://" + listener.Addr().String() + "/" + hex.EncodeToString(secret[:]) + "/"}, nil
-}
-
 func startPlayback(ctx context.Context, tr http.RoundTripper, address string, session youtubeSession) (string, error) {
 	return preparePlayback(ctx, tr, address, session, nil)
 }
@@ -84,15 +65,15 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 		next.Header.Del("Referer")
 		return nil
 	}}
-	endpoint := session.endpoint
-	if endpoint == nil {
-		endpoint, err = openEndpoint()
-		if err != nil {
-			return "", err
-		}
+	var secret [24]byte
+	if _, err = rand.Read(secret[:]); err != nil || ctx.Err() != nil {
+		return "", errStream
 	}
-	listener := endpoint.Listener
-	p.root = endpoint.root
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", errors.New("无法启动本机播放服务")
+	}
+	p.root = "http://" + listener.Addr().String() + "/" + hex.EncodeToString(secret[:]) + "/"
 	serving := false
 	defer func() {
 		if !serving {

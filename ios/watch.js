@@ -1,13 +1,11 @@
-// Evaluated only in the visible watch document. The media address is issued
-// by the native relay; never put the site's remote URL back into a <video>.
-(function (action, id, local) {
+// Read the current video metadata and hide the page player while AVPlayer is docked.
+(function (action, id) {
     'use strict';
     if (window !== window.top || location.protocol !== 'https:' ||
         !/^(www|m)\.youtube\.com$/.test(location.host) || location.pathname !== '/watch' ||
         new URL(location.href).searchParams.get('v') !== id) return 'changed';
     var player = document.getElementById('movie_player');
-    var video = document.querySelector('video[data-pad-local]') ||
-        document.querySelector('#movie_player video, #player video, video.html5-main-video, ytm-player video');
+    var video = document.querySelector('#movie_player video, #player video, video.html5-main-video, ytm-player video');
     if (action === 'snapshot') {
         var info;
         try { info = player && player.getPlayerResponse && player.getPlayerResponse(); } catch (_) {}
@@ -40,34 +38,12 @@
         if (style && style.tagName === 'STYLE') style.remove();
         return 'restored';
     }
-    if (action === 'dock' && !document.getElementById('pad-inline-style')) {
+    if (action !== 'dock') return '';
+    if (!document.getElementById('pad-inline-style')) {
         var hide = document.createElement('style');
         hide.id = 'pad-inline-style';
         hide.textContent = '#player-container-outer,#player-container-id,#player-container,#movie_player{display:none!important}';
         document.head.appendChild(hide);
     }
-    if (!video) return 'missing';
-    if (action === 'stop' || action === 'dock') {
-        video.pause();
-        if (video.hasAttribute('data-pad-local')) {
-            video.removeAttribute('data-pad-local'); video.removeAttribute('src'); video.load();
-        }
-        return 'stopped';
-    }
-    if (action === 'attach') {
-        if (!/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{48}\/(?:\d+|master)\.(?:mp4|m3u8)$/.test(local)) return 'error';
-        video.setAttribute('playsinline',''); video.setAttribute('webkit-playsinline','');
-        video.removeAttribute('crossorigin'); video.setAttribute('data-pad-local','');
-        video.controls = true; video.src = local; video.load();
-        try {
-            var promise = video.play();
-            if (promise && promise.catch) promise.catch(function (err) {
-                if (video.src === local && err.name === 'NotAllowedError') video.setAttribute('data-pad-local','tap');
-            });
-        } catch (_) {}
-        return 'attached';
-    }
-    if (video.error || video.src !== local) return 'error';
-    if (video.currentTime > 0 || video.readyState >= 2) return 'ready';
-    return video.getAttribute('data-pad-local') === 'tap' ? 'tap' : 'loading';
+    if (video) video.pause();
 })

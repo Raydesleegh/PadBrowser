@@ -37,12 +37,6 @@ func fetch(ctx context.Context, tr http.RoundTripper, method, address string, he
 	return fetchTo(ctx, tr, method, address, headers, body, blockAds, nil)
 }
 
-type watchPolicy struct {
-	id       string
-	endpoint *mediaEndpoint
-}
-type watchKey struct{}
-
 // A nil sink is the buffered interface used by tests. Production sends headers
 // once, then borrowed chunks synchronously; local synthetic responses are small.
 type responseSink func(*response, []byte) bool
@@ -151,14 +145,7 @@ func fetchTo(ctx context.Context, tr http.RoundTripper, method, address string, 
 	h.Set("X-DNS-Prefetch-Control", "off")
 	// UIWebView media and WebSockets may bypass NSURLProtocol. Restrict them
 	// without replacing a site's own (possibly stricter) policy.
-	media := "'none'"
-	if policy, ok := ctx.Value(watchKey{}).(watchPolicy); ok && html && method == "GET" && req.URL.Scheme == "https" &&
-		(req.URL.Host == "www.youtube.com" || req.URL.Host == "m.youtube.com") && req.URL.EscapedPath() == "/watch" &&
-		policy.id != "" && youtubeID(req.URL) == policy.id && len(req.URL.Query()["v"]) == 1 {
-		media = policy.endpoint.root
-		h.Set("Cache-Control", "no-store") // This document is tied to a single playback.
-	}
-	h.Add("Content-Security-Policy", "connect-src http: https:; media-src "+media+"; object-src 'none'; worker-src 'none'")
+	h.Add("Content-Security-Policy", "connect-src http: https:; media-src 'none'; object-src 'none'; worker-src 'none'")
 	for k, v := range h {
 		out.Headers[k] = strings.Join(v, ", ")
 	}

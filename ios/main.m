@@ -55,14 +55,6 @@ static NSString *WatchCookie(NSString *address) {
     return [NSHTTPCookie requestHeaderFieldsWithCookies:cookies][@"Cookie"] ?: @"";
 }
 
-typedef NS_ENUM(NSInteger, PBMode) { PBAutomatic, PBWeb, PBInline, PBFullScreen };
-static NSArray<NSString *> *ModeNames(void) {
-    return @[@"自动选择", @"网页原生播放", @"网页内嵌系统播放器", @"独立全屏播放器"];
-}
-static PBMode PlaybackMode(void) {
-    NSInteger value = [NSUserDefaults.standardUserDefaults integerForKey:@"YouTubePlaybackMode"];
-    return value >= PBAutomatic && value <= PBFullScreen ? (PBMode)value : PBAutomatic;
-}
 static NSString *VideoID(NSURL *url) {
     if (!url.host.length) return nil;
     char *raw = PBVideoID((char *)url.absoluteString.UTF8String);
@@ -95,10 +87,10 @@ static char PlaybackStatus;
 @property (nonatomic, copy) NSArray<NSDictionary *> *nodes;
 @property (nonatomic, strong) NSMutableArray<PBTab *> *tabs;
 @property (nonatomic) NSUInteger tabClock;
-@property (nonatomic, strong) NSURL *backupStream, *watchURL, *webMedia;
+@property (nonatomic, strong) NSURL *backupStream, *watchURL;
 @property (nonatomic, strong) UIView *playerDock;
 @property (nonatomic, strong) NSLayoutConstraint *dockHeight;
-@property (nonatomic) BOOL waitingForPage, webAllowed;
+@property (nonatomic) BOOL waitingForPage;
 @property (nonatomic, copy) NSString *watchID;
 @property (nonatomic, strong) dispatch_queue_t storage;
 @property (nonatomic) BOOL switching;
@@ -351,15 +343,15 @@ static char PlaybackStatus;
     BOOL clicked = type == UIWebViewNavigationTypeLinkClicked;
     BOOL mainFrame = !r.mainDocumentURL || [r.URL isEqual:r.mainDocumentURL];
     // Only foreground top-level navigations can reserve a player. Normalize
-    // Shorts / short links to an HTTPS watch page before granting media CSP.
+    // Shorts / short links to an HTTPS watch page before starting inline playback.
     NSString *video = mainFrame ? VideoID(r.URL) : nil;
     if (video && [r.HTTPMethod isEqual:@"GET"]) {
         BOOL watch = [r.URL.scheme isEqual:@"https"] && !r.URL.port &&
             [@[@"www.youtube.com", @"m.youtube.com"] containsObject:r.URL.host.lowercaseString] && [r.URL.path isEqual:@"/watch"];
-        if (PlaybackMode() == PBFullScreen || !watch) {
+        if (!watch) {
             [self stopStream];
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (view == self.web && !self.presentedViewController) [self startStream:WatchURL(video)];
+                if (view == self.web && !self.presentedViewController) [self loadPage:WatchURL(video)];
             });
             return NO;
         }
@@ -477,7 +469,7 @@ static char PlaybackStatus;
     if (!self.browserAgent.length) self.browserAgent = [page stringByEvaluatingJavaScriptFromString:@"navigator.userAgent"];
     page.delegate = self; page.scalesPageToFit = YES;
     page.dataDetectorTypes = UIDataDetectorTypeNone;
-    page.mediaPlaybackRequiresUserAction = YES; page.allowsInlineMediaPlayback = YES;
+    page.mediaPlaybackRequiresUserAction = YES; page.allowsInlineMediaPlayback = NO;
     page.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view insertSubview:page atIndex:0];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -668,22 +660,6 @@ static char PlaybackStatus;
     }];
     [self presentSheet:a];
 }
-- (void)playbackSettings {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"YouTube 播放方式"
-        message:@"自动选择：先用观看页播放器，无法启动时切换到内嵌系统播放器。仅使用当前节点。切换后请重新打开视频。"
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *names = ModeNames();
-    for (NSInteger i = 0; i < (NSInteger)names.count; i++) {
-        NSString *name = names[i];
-        [self addTo:sheet title:i == PlaybackMode() ? [@"✓  " stringByAppendingString:name] : name block:^{
-            if (i == PlaybackMode()) return;
-            [self stopStream];
-            [NSUserDefaults.standardUserDefaults setInteger:i forKey:@"YouTubePlaybackMode"];
-            self.status.text = [name stringByAppendingString:@" · 请重新打开视频"];
-        }];
-    }
-    [self presentSheet:sheet];
-}
 - (NSString *)watchScript:(NSString *)action {
     if (!self.watchID) return nil;
     static NSString *function;
@@ -693,7 +669,7 @@ static char PlaybackStatus;
         function = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     });
     if (!function.length) return nil;
-    NSArray *args = @[action, self.watchID, self.webMedia.absoluteString ?: @""];
+    NSArray *args = @[action, self.watchID];
     NSData *data = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     return [self.web stringByEvaluatingJavaScriptFromString:[NSString stringWithFormat:@"%@.apply(null,%@)",function,json]];
@@ -702,7 +678,6 @@ static char PlaybackStatus;
     [self stopStream]; [self resetVerification];
     self.watchURL = url; self.watchID = video; self.waitingForPage = YES;
     unsigned long long ticket = PBReserve(); self.playbackID = ticket;
-    self.webAllowed = PlaybackMode() != PBInline && PBReserveWatch(ticket, (char *)url.absoluteString.UTF8String);
     [self.playButton setTitle:@"取消" forState:UIControlStateNormal];
     self.status.text = @"正在打开 YouTube 观看页…";
     // A slow subframe can keep UIWebView.loading true indefinitely.
@@ -713,37 +688,8 @@ static char PlaybackStatus;
 - (void)resolveWatch {
     self.waitingForPage = NO;
     NSString *snapshot = [self watchScript:@"snapshot"];
-    if ([snapshot isEqual:@"changed"] || !self.webAllowed) {
-        if (PlaybackMode() == PBWeb) {
-            [self stopStream]; self.status.text = @"无法在当前观看页安全启动网页播放，请尝试内嵌模式"; return;
-        }
-        self.webAllowed = NO;
-    }
     if (![snapshot hasPrefix:@"{"] || snapshot.length > 1048576) snapshot = @"";
     [self resolveStream:self.watchURL snapshot:snapshot];
-}
-- (void)tryWeb:(unsigned long long)ticket attempts:(NSUInteger)attempts {
-    if (self.playbackID != ticket || !self.webMedia) return;
-    NSString *state = [self watchScript:attempts ? @"check" : @"attach"];
-    if ([state isEqual:@"changed"]) { [self stopStream]; return; }
-    if ([state isEqual:@"ready"]) {
-        self.status.text = @"网页播放器已就绪 · 如未自动播放，请轻点画面";
-        [self.playButton setTitle:@"停止" forState:UIControlStateNormal]; return;
-    }
-    if ([state isEqual:@"tap"]) self.status.text = @"请轻点网页播放器开始播放";
-    else if (!attempts) self.status.text = @"正在启动网页播放器…";
-    if (attempts >= 16 || !state.length || [state isEqual:@"missing"] || [state isEqual:@"error"]) {
-        if (PlaybackMode() == PBAutomatic) {
-            NSURL *local = self.webMedia; self.webMedia = nil;
-            [self showPlayer:local];
-        } else if (![state isEqual:@"tap"]) {
-            [self stopStream]; self.status.text = @"网页播放器未能启动，请在更多中切换到内嵌系统播放器";
-        }
-        return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
-        [self tryWeb:ticket attempts:attempts+1];
-    });
 }
 - (void)startStream:(NSURL *)url {
     if (!self.ready || self.playbackID) return;
@@ -752,7 +698,7 @@ static char PlaybackStatus;
     }
     [self resetVerification];
     NSString *video = VideoID(url);
-    if (video && PlaybackMode() != PBFullScreen) { [self loadPage:WatchURL(video)]; return; }
+    if (video) { [self loadPage:WatchURL(video)]; return; }
     self.playbackID = PBReserve();
     [self resolveStream:url snapshot:@""];
 }
@@ -783,10 +729,7 @@ static char PlaybackStatus;
             NSURL *root = local.URLByDeletingLastPathComponent;
             [ProxyProtocol setPlaybackRoot:root];
             self.backupStream = [backup hasPrefix:root.absoluteString] ? [NSURL URLWithString:backup] : nil;
-            if (self.watchID && self.webAllowed) {
-                self.webMedia = local;
-                [self tryWeb:ticket attempts:0];
-            } else [self showPlayer:local];
+            [self showPlayer:local];
         });
     });
 }
@@ -799,7 +742,6 @@ static char PlaybackStatus;
 }
 - (void)showPlayer:(NSURL *)local {
     AVPlayerViewController *screen = [AVPlayerViewController new];
-    screen.modalPresentationStyle = UIModalPresentationFullScreen;
     screen.allowsPictureInPicturePlayback = NO;
     screen.player = [AVPlayer playerWithURL:local];
     self.streamScreen = screen;
@@ -820,7 +762,11 @@ static char PlaybackStatus;
         self.status.text = @"内嵌系统播放器 · 视频通过当前节点加载";
         [self.playButton setTitle:@"停止" forState:UIControlStateNormal];
         [screen.player play];
-    } else [self presentViewController:screen animated:YES completion:^{[screen.player play];}];
+    } else {
+        // Only non-YouTube media links use the standalone player.
+        screen.modalPresentationStyle = UIModalPresentationFullScreen;
+        [self presentViewController:screen animated:YES completion:^{[screen.player play];}];
+    }
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context != &PlaybackStatus) { [super observeValueForKeyPath:keyPath ofObject:object change:change context:context]; return; }
@@ -852,9 +798,8 @@ static char PlaybackStatus;
         [self.streamScreen.view removeFromSuperview]; [self.streamScreen removeFromParentViewController];
         self.dockHeight.constant = 0;
     }
-    if (self.webMedia) [self watchScript:@"stop"];
-    self.watchID = nil; self.watchURL = nil; self.webMedia = nil;
-    self.waitingForPage = NO; self.webAllowed = NO;
+    self.watchID = nil; self.watchURL = nil;
+    self.waitingForPage = NO;
     self.backupStream = nil; self.streamScreen.player = nil; self.streamScreen = nil;
     PBCancel(self.playbackID); self.playbackID = 0;
     [ProxyProtocol setPlaybackRoot:nil];
@@ -893,7 +838,6 @@ static char PlaybackStatus;
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PadBrowser" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     BOOL ads = [ProxyProtocol blockAdsForHost:self.web.request.URL.host];
     [self addTo:sheet title:ads ? @"网页广告拦截 · 已开启" : @"网页广告拦截 · 已关闭" block:^{[self adSettings];}];
-    [self addTo:sheet title:[@"YouTube 播放方式 · " stringByAppendingString:ModeNames()[PlaybackMode()]] block:^{[self playbackSettings];}];
     [self addTo:sheet title:@"YouTube 登录" block:^{[self youtubeSignIn];}];
     if (self.verificationVideo) [self addTo:sheet title:@"取消待重试的视频" block:^{[self resetVerification];}];
     [self addTo:sheet title:@"节点管理" block:^{[self settings];}];

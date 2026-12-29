@@ -52,42 +52,31 @@ console.log('YouTube click routing passed');
 {
     const source = require('node:fs').readFileSync(__dirname + '/../ios/watch.js','utf8');
     const href = new URL('https://m.youtube.com/watch?v=' + id);
-    const local = 'http://127.0.0.1:41000/' + 'a'.repeat(48) + '/master.m3u8';
-    const attrs = new Map();
-    let video = {src:'https://r1.googlevideo.com/videoplayback?itag=18',
-        setAttribute(k,v){attrs.set(k,v);}, removeAttribute(k){attrs.delete(k);if(k==='src')this.src='';},
-        getAttribute:k=>attrs.get(k), hasAttribute:k=>attrs.has(k),
-        load(){},pause(){this.paused=true;},play(){return {catch(fn){fn({name:'NotAllowedError'});}};}};
+    const video = {src:'https://r1.googlevideo.com/videoplayback?itag=18',pause(){this.paused=true;}};
     const info = {videoDetails:{videoId:id},playabilityStatus:{status:'OK'},streamingData:{
         adaptiveFormats:[{mimeType:'video/mp4', initRange:{start:'0',end:'100'},indexRange:{start:'101',end:'250'},signatureCipher:'excluded'}]},
         playerAds:['excluded']};
     const win = {};win.top=win;
-    const env = {URL, location:href, window:win, document:{querySelector:()=>video,getElementById:()=>({getPlayerResponse:()=>info})}};
-    const watch = (action,url=local) => vm.runInNewContext(source+'.apply(null,'+JSON.stringify([action,id,url])+')', env);
+    let style;
+    const document = {
+        querySelector:()=>video,
+        getElementById:key=>key==='pad-inline-style'?style:{getPlayerResponse:()=>info},
+        createElement:()=>({tagName:'STYLE',remove(){style=null;}}),
+        head:{appendChild(node){style=node;}}
+    };
+    const env = {URL, location:href, window:win, document};
+    const watch = action => vm.runInNewContext(source+'.apply(null,'+JSON.stringify([action,id])+')', env);
     const json = watch('snapshot');
     assert.ok(!json.includes('excluded'));
     const stream = JSON.parse(json).streamingData;
     assert.equal(stream.formats[0].url,video.src);
     assert.deepEqual(stream.adaptiveFormats[0].indexRange, {start:'101',end:'250'});
     info.videoDetails.videoId = '01234567890';assert.equal(watch('snapshot'),'');info.videoDetails.videoId=id;
-    assert.equal(watch('attach','https://r1.googlevideo.com/video.mp4'),'error');
-    assert.equal(watch('attach'),'attached');assert.equal(video.src,local);assert.equal(watch('check'),'tap');
-    video.readyState=3;assert.equal(watch('check'),'ready');
-    video.error={};assert.equal(watch('check'),'error');
-    assert.equal(watch('stop'),'stopped');assert.ok(video.paused);assert.equal(video.src,'');
-    video=null;assert.equal(watch('attach'),'missing');
-    href.search='?v=01234567890';assert.equal(watch('attach'),'changed');
+    watch('dock');
+    assert.ok(video.paused && style);
+    assert.equal(video.src,stream.formats[0].url);
+    watch('restore');assert.equal(style,null);
+    href.search='?v=01234567890';assert.equal(watch('dock'),'changed');assert.equal(style,null);
     href.href='https://other.example/watch?v='+id;assert.equal(watch('snapshot'),'changed');
-    console.log('YouTube watch player and relay checks passed');
-}
-{
-    const location = new URL('https://www.youtube.com/watch?v=' + id);
-    const window = {}; window.top=window;
-    let style, paused=false;
-    const document = {getElementById:key=>key==='pad-inline-style'?style:null,
-        querySelector:()=>({pause(){paused=true;},hasAttribute:()=>false}),
-        createElement:()=>({tagName:'STYLE',remove(){style=null;}}),head:{appendChild(node){style=node;}}};
-    const watch = vm.runInNewContext(require('node:fs').readFileSync(__dirname + '/../ios/watch.js','utf8'),{window,document,URL,location});
-    watch('dock',id);assert.ok(paused && style);
-    watch('restore',id);assert.equal(style,null);
+    console.log('YouTube inline snapshot, dock and restore passed');
 }

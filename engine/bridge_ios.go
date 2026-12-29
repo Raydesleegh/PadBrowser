@@ -32,10 +32,6 @@ func init() {
 var guard sync.Mutex
 var current *session
 var serialID uint64
-
-// At most one foreground watch document has an active playback reservation.
-var watchTicket uint64
-var watchPage watchPolicy
 var webIDs = map[uint64]bool{}
 var pending = map[uint64]context.CancelFunc{}
 
@@ -58,7 +54,6 @@ func PBConfigure(uri *C.char) *C.char {
 		delete(pending, n)
 		delete(webIDs, n)
 	}
-	watchTicket, watchPage = 0, watchPolicy{}
 	old := current
 	current = next
 	guard.Unlock()
@@ -81,9 +76,6 @@ func PBReserve() C.ulonglong {
 //export PBCancel
 func PBCancel(n C.ulonglong) {
 	guard.Lock()
-	if watchTicket == uint64(n) {
-		watchTicket, watchPage = 0, watchPolicy{}
-	}
 	cancel := pending[uint64(n)]
 	delete(pending, uint64(n))
 	delete(webIDs, uint64(n))
@@ -153,9 +145,6 @@ func PBFetch(n C.ulonglong, method, address, fields *C.char, body unsafe.Pointer
 		return C.CString("节点不可用或请求已取消")
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 40*time.Second)
-	if watchTicket != 0 {
-		ctx = context.WithValue(ctx, watchKey{}, watchPage)
-	}
 	pending[uint64(n)] = cancel
 	guard.Unlock()
 	defer cancel()
@@ -252,27 +241,6 @@ func PBVideoID(address *C.char) *C.char {
 	return C.CString(id)
 }
 
-//export PBReserveWatch
-func PBReserveWatch(n C.ulonglong, address *C.char) C.int {
-	u, err := url.Parse(C.GoString(address))
-	if err != nil || youtubeID(u) == "" {
-		return 0
-	}
-	ep, err := openEndpoint()
-	if err != nil {
-		return 0
-	}
-	guard.Lock()
-	defer guard.Unlock()
-	if prior, ok := pending[uint64(n)]; !ok || prior != nil || current == nil || watchTicket != 0 {
-		ep.Close()
-		return 0
-	}
-	watchTicket, watchPage = uint64(n), watchPolicy{youtubeID(u), ep}
-	pending[watchTicket] = func() { ep.Close() }
-	return 1
-}
-
 //export PBStartPlayback
 func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapshot *C.char, verify *C.int, alternate **C.char) *C.char {
 	guard.Lock()
@@ -284,22 +252,10 @@ func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent, snapsh
 		return C.CString("请先选择节点")
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	var ep *mediaEndpoint
-	if watchTicket == uint64(n) {
-		ep = watchPage.endpoint
-		u, err := url.Parse(C.GoString(address))
-		if err != nil || youtubeID(u) != watchPage.id {
-			guard.Unlock()
-			cancel()
-			PBCancel(n)
-			return C.CString("观看页已变更，请重试")
-		}
-		watchTicket, watchPage = 0, watchPolicy{}
-	}
 	pending[uint64(n)] = cancel
 	guard.Unlock()
 	// Keep this reservation until dismissal, cancellation or a node change.
-	session := youtubeSession{cookie: C.GoString(cookie), mobileCookie: C.GoString(mobileCookie), agent: C.GoString(agent), snapshot: C.GoString(snapshot), endpoint: ep}
+	session := youtubeSession{cookie: C.GoString(cookie), mobileCookie: C.GoString(mobileCookie), agent: C.GoString(agent), snapshot: C.GoString(snapshot)}
 	var backup string
 	local, err := preparePlayback(ctx, s.transport, C.GoString(address), session, &backup)
 	if err == errYouTubeLogin {

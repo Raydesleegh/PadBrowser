@@ -1,5 +1,4 @@
-// Force a top-level watch document (including for SPA taps) so WebKit can
-// receive a new per-video CSP. The native delegate selects the player.
+// Open a top-level watch page even for SPA taps so the native player can dock.
 (function () {
     'use strict';
     if (window !== window.top || window.__padVideoTaps ||

@@ -184,7 +184,6 @@ var (
 
 type youtubeSession struct {
 	cookie, mobileCookie, agent, snapshot string
-	endpoint                              *mediaEndpoint
 }
 
 // A 429 alone indicates throttling, not necessarily an account problem.
@@ -365,7 +364,7 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 			return src, session.agent, err
 		}
 	}
-	if session.snapshot == "" && session.endpoint == nil && session.cookie == "" && session.mobileCookie == "" {
+	if session.snapshot == "" && session.cookie == "" && session.mobileCookie == "" {
 		data, err := guestPlayer(ctx, client, id)
 		src, err := lookup(data, err, iosUA)
 		if err == nil || err == errYouTubeLogin || err == errVideoRate || err == errVideoRestricted {
