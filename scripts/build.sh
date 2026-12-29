@@ -32,6 +32,6 @@ cp ios/find.js engine/youtube.js "$app/"
 python3 scripts/icons.py "$app"
 xcrun vtool -show-build "$app/PadBrowser" | tee "$out/version.txt"
 grep -Eq '(minos|version) 12\.0([. ]|$)' "$out/version.txt"
-xcrun lipo -verify_arch arm64 "$app/PadBrowser"
+xcrun lipo "$app/PadBrowser" -verify_arch arm64
 # Sideloadly supplies the provisioning profile and signature on Windows.
 (cd "$out" && rm -f PadBrowser.ipa && /usr/bin/zip -qry PadBrowser.ipa Payload && unzip -tq PadBrowser.ipa)
