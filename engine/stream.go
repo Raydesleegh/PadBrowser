@@ -23,13 +23,20 @@ import (
 // Its opaque paths identify resources registered by this playback, never a
 // client-provided destination. Only the existing node transport fetches media.
 type playback struct {
-	client      *http.Client
-	youtube     bool
-	agent, root string
-	mu          sync.Mutex
-	paths       map[videoSource]string
-	resources   map[string]videoSource
-	urlBytes    int
+	client          *http.Client
+	youtube         bool
+	agent, root     string
+	mu              sync.Mutex
+	paths           map[videoSource]string
+	resources       map[string]videoSource
+	urlBytes        int
+	windowRefs      int
+	nextID          uint64
+	windows         map[string][][]string
+	refs            map[string]int
+	first           []byte
+	firstUntil      time.Time
+	primary, backup string
 }
 
 func (p *playback) allowed(u *url.URL) bool {
@@ -40,6 +47,10 @@ func (p *playback) allowed(u *url.URL) bool {
 var errStream = errors.New("不支持的视频地址或播放列表")
 
 func startPlayback(ctx context.Context, tr http.RoundTripper, address string, session youtubeSession) (string, error) {
+	return preparePlayback(ctx, tr, address, session, nil)
+}
+
+func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, session youtubeSession, alternate *string) (string, error) {
 	u, err := url.Parse(address)
 	if err != nil || tr == nil {
 		return "", errStream
@@ -53,11 +64,26 @@ func startPlayback(ctx context.Context, tr http.RoundTripper, address string, se
 		next.Header.Del("Referer")
 		return nil
 	}}
+	var secret [24]byte
+	if _, err = rand.Read(secret[:]); err != nil || ctx.Err() != nil {
+		return "", errStream
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", errors.New("无法启动本机播放服务")
+	}
+	p.root = "http://" + listener.Addr().String() + "/" + hex.EncodeToString(secret[:]) + "/"
+	serving := false
+	defer func() {
+		if !serving {
+			listener.Close()
+		}
+	}()
 	source := videoSource{address: address}
 	if p.youtube {
 		resolve, cancel := context.WithTimeout(ctx, 35*time.Second)
 		defer cancel()
-		source, p.agent, err = resolveYouTube(resolve, p.client, id, session)
+		source, p.agent, err = p.resolve(resolve, id, session)
 		if err != nil {
 			return "", err
 		}
@@ -70,20 +96,18 @@ func startPlayback(ctx context.Context, tr http.RoundTripper, address string, se
 			return "", errors.New("请使用 YouTube 视频链接或 MP4、M4V、MOV、M3U8 直链")
 		}
 	}
-	var secret [24]byte
-	if _, err = rand.Read(secret[:]); err != nil || ctx.Err() != nil {
-		return "", errStream
-	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	local, err := p.registerPinned(source)
 	if err != nil {
-		return "", errors.New("无法启动本机播放服务")
-	}
-	p.root = "http://" + listener.Addr().String() + "/" + hex.EncodeToString(secret[:]) + "/"
-	local, err := p.register(source)
-	if err != nil {
-		listener.Close()
 		return "", err
 	}
+	if ctx.Err() != nil {
+		return "", errStream
+	}
+	p.primary = local
+	if alternate != nil {
+		*alternate = p.backup
+	}
+	serving = true
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	context.AfterFunc(ctx, func() { srv.Close() })
@@ -91,13 +115,29 @@ func startPlayback(ctx context.Context, tr http.RoundTripper, address string, se
 	return local, nil
 }
 
-func (p *playback) register(src videoSource) (string, error) {
+func (p *playback) registerPinned(src videoSource) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	local, err := p.registerLocked(src)
+	if err == nil {
+		p.refs[local]++
+	}
+	return local, err
+}
+
+func (p *playback) registerLocked(src videoSource) (string, error) {
 	u, err := url.Parse(src.address)
 	if err != nil || !p.allowed(u) || len(src.address) > 16384 {
 		return "", errStream
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if p.refs == nil {
+		p.refs = make(map[string]int)
+		p.windows = make(map[string][][]string)
+	}
+	if p.paths == nil {
+		p.paths = make(map[videoSource]string)
+		p.resources = make(map[string]videoSource)
+	}
 	if local, ok := p.paths[src]; ok {
 		return local, nil
 	}
@@ -115,7 +155,8 @@ func (p *playback) register(src videoSource) (string, error) {
 			ext = ".mp4"
 		}
 	}
-	local := p.root + strconv.Itoa(len(p.paths)) + ext
+	local := p.root + strconv.FormatUint(p.nextID, 10) + ext
+	p.nextID++
 	p.paths[src], p.resources[local] = local, src
 	p.urlBytes += len(src.address)
 	return local, nil
@@ -125,7 +166,8 @@ var mediaRange = regexp.MustCompile(`^bytes=([0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19
 
 func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
-	src, ok := p.resources["http://"+r.Host+r.URL.Path]
+	key := "http://" + r.Host + r.URL.Path
+	src, ok := p.resources[key]
 	p.mu.Unlock()
 	if !ok || (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" {
 		w.WriteHeader(404)
@@ -134,9 +176,29 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	method := r.Method
 	if src.hls {
+		p.mu.Lock()
+		initial := p.first
+		if key != p.primary || time.Now().After(p.firstUntil) {
+			initial = nil
+		}
+		if key == p.primary && r.Method == "GET" {
+			p.first = nil
+		}
+		p.mu.Unlock()
+		if initial != nil {
+			writeManifest(w, r, initial)
+			return
+		}
 		method = "GET"
 	}
-	req, err := http.NewRequestWithContext(r.Context(), method, src.address, nil)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	if src.hls {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, 18*time.Second)
+		defer stop()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, src.address, nil)
 	if err != nil {
 		w.WriteHeader(400)
 		return
@@ -146,7 +208,7 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if v := r.Header.Get("Range"); !src.hls && mediaRange.MatchString(v) {
 		req.Header.Set("Range", v)
 	}
-	res, err := p.client.Do(req)
+	res, err := p.requestMedia(req)
 	if err != nil {
 		w.WriteHeader(502)
 		return
@@ -157,16 +219,12 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if src.hls {
-		manifest, err := p.playlist(res.Request.URL, res.Body)
+		manifest, err := p.playlistFor(key, res.Request.URL, res.Body)
 		if err != nil {
 			w.WriteHeader(502)
 			return
 		}
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		w.Header().Set("Content-Length", strconv.Itoa(len(manifest)))
-		if r.Method == "GET" {
-			w.Write(manifest)
-		}
+		writeManifest(w, r, manifest)
 		return
 	}
 	// Never forward remote redirects, playlist MIME types or a disguised
@@ -180,9 +238,13 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(502)
 		return
 	}
-	reader := bufio.NewReader(res.Body)
+	reader := bufio.NewReader(&idleReader{Reader: res.Body, cancel: cancel, timeout: mediaIdle})
 	if r.Method == "GET" && (res.StatusCode == 200 || strings.HasPrefix(res.Header.Get("Content-Range"), "bytes 0-")) {
-		start, _ := reader.Peek(16)
+		start, peekErr := reader.Peek(16)
+		if peekErr != nil && peekErr != io.EOF {
+			w.WriteHeader(502)
+			return
+		}
 		if bytes.HasPrefix(bytes.TrimSpace(bytes.TrimPrefix(start, []byte{0xef, 0xbb, 0xbf})), []byte("#")) {
 			w.WriteHeader(502)
 			return
@@ -196,6 +258,52 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(res.StatusCode)
 	if r.Method == "GET" {
-		io.Copy(w, reader)
+		if _, err := io.Copy(w, reader); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 	}
+}
+
+const mediaIdle = 20 * time.Second
+
+type idleReader struct {
+	io.Reader
+	cancel  context.CancelFunc
+	timeout time.Duration
+	timer   *time.Timer
+}
+
+func (r *idleReader) Read(b []byte) (int, error) {
+	// Backpressure from a paused player is not a stalled upstream read.
+	if r.timer == nil {
+		r.timer = time.AfterFunc(r.timeout, r.cancel)
+	} else {
+		r.timer.Reset(r.timeout)
+	}
+	n, err := r.Reader.Read(b)
+	r.timer.Stop()
+	return n, err
+}
+
+func writeManifest(w http.ResponseWriter, r *http.Request, b []byte) {
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	if r.Method == "GET" {
+		w.Write(b)
+	}
+}
+
+func (p *playback) requestMedia(req *http.Request) (*http.Response, error) {
+	res, err := p.client.Do(req)
+	// Retry only a transient gateway failure before forwarding any bytes.
+	if err != nil || (res.StatusCode != 502 && res.StatusCode != 503 && res.StatusCode != 504) || res.Header.Get("Retry-After") != "" {
+		return res, err
+	}
+	res.Body.Close()
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(300 * time.Millisecond):
+	}
+	return p.client.Do(req.Clone(req.Context()))
 }

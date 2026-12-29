@@ -111,9 +111,8 @@ func videoSources(data []byte, id string) ([]videoSource, error) {
 	return sources, nil
 }
 
-// A valid player response can still point at an unavailable CDN URL. Probe
-// just the header via the same node before committing to that stream.
-func probeSource(ctx context.Context, client *http.Client, src videoSource, agent string) bool {
+// Validate the complete first HLS document, but fetch just the MP4 signature.
+func (p *playback) probeSource(ctx context.Context, src videoSource, agent string) bool {
 	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probe, "GET", src.address, nil)
@@ -124,7 +123,8 @@ func probeSource(ctx context.Context, client *http.Client, src videoSource, agen
 	if !src.hls {
 		req.Header.Set("Range", "bytes=0-15")
 	}
-	res, err := client.Do(req)
+	req.Header.Set("Accept-Encoding", "identity")
+	res, err := p.client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -132,12 +132,28 @@ func probeSource(ctx context.Context, client *http.Client, src videoSource, agen
 	if res.StatusCode != 200 && res.StatusCode != 206 {
 		return false
 	}
-	head, err := io.ReadAll(io.LimitReader(res.Body, 16))
-	if err != nil {
+	if enc := res.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
 		return false
 	}
 	if src.hls {
-		return bytes.HasPrefix(bytes.TrimPrefix(head, []byte{0xef, 0xbb, 0xbf}), []byte("#EXTM3U"))
+		key, err := p.registerPinned(src)
+		if err != nil {
+			return false
+		}
+		manifest, err := p.playlistFor(key, res.Request.URL, res.Body)
+		if err != nil {
+			p.mu.Lock()
+			p.releasePinLocked(key)
+			p.mu.Unlock()
+			return false
+		}
+		p.first = manifest
+		p.firstUntil = time.Now().Add(8 * time.Second)
+		return true
+	}
+	head, err := io.ReadAll(io.LimitReader(res.Body, 16))
+	if err != nil {
+		return false
 	}
 	return len(head) >= 8 && string(head[4:8]) == "ftyp"
 }
@@ -146,6 +162,7 @@ var (
 	errYouTubeLogin    = errors.New("YouTube 要求登录或确认你不是机器人。请在本应用内完成官方验证，保持当前节点，然后重试。")
 	errVideoRestricted = errors.New("YouTube 未允许当前账号播放此视频，请在官网确认年龄、地区或观看权限。")
 	errVideoFormat     = errors.New("YouTube 未提供本机支持的 HLS 或带声音的 MP4，或当前节点无法读取视频。")
+	errVideoProbe      = errors.New("视频源不可用或首份播放列表不受支持")
 	errVideoRate       = errors.New("YouTube 暂时限制了当前网络的请求频率，请稍后再试。")
 	errVideoNetwork    = errors.New("无法通过当前节点读取 YouTube，请检查网络后重试。")
 )
@@ -167,7 +184,7 @@ func readPlayerResponse(res *http.Response) ([]byte, error) {
 		}
 		return nil, errVideoNetwork
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxResource))
+	data, err := readBounded(res.Body, res.ContentLength, maxResource)
 	if err != nil {
 		return nil, errVideoNetwork
 	}
@@ -222,6 +239,11 @@ func guestPlayer(ctx context.Context, client *http.Client, id string) ([]byte, e
 }
 
 func resolveYouTube(ctx context.Context, client *http.Client, id string, session youtubeSession) (videoSource, string, error) {
+	return (&playback{client: client, youtube: true}).resolve(ctx, id, session)
+}
+
+func (p *playback) resolve(ctx context.Context, id string, session youtubeSession) (videoSource, string, error) {
+	client := p.client
 	if !videoID.MatchString(id) || client.Transport == nil {
 		return videoSource{}, "", errVideoFormat
 	}
@@ -238,17 +260,24 @@ func resolveYouTube(ctx context.Context, client *http.Client, id string, session
 		if err != nil {
 			return videoSource{}, err
 		}
-		for _, source := range sources {
-			if probeSource(ctx, client, source, agent) {
+		for i, source := range sources {
+			if p.probeSource(ctx, source, agent) {
+				if source.hls && i+1 < len(sources) {
+					// One startup fallback from this exact response, never a new identity.
+					p.backup, _ = p.registerPinned(sources[i+1])
+				}
 				return source, nil
 			}
+		}
+		if len(sources) > 0 {
+			return videoSource{}, errVideoProbe
 		}
 		return videoSource{}, errVideoFormat
 	}
 	if session.cookie == "" {
 		data, err := guestPlayer(ctx, client, id)
 		src, err := lookup(data, err, iosUA)
-		if err != errVideoFormat && err != errVideoNetwork {
+		if err != errVideoFormat && err != errVideoNetwork && err != errVideoProbe {
 			return src, iosUA, err
 		}
 	}

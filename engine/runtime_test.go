@@ -88,7 +88,10 @@ func TestTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.close()
-	destination := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	destination := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Error("HTTP/2 not negotiated through tunnel")
+		}
 		if r.Header.Get("Proxy-Authorization") != "" {
 			t.Error("leaked proxy credentials")
 		}
@@ -98,6 +101,8 @@ func TestTunnel(t *testing.T) {
 		w.WriteHeader(302)
 		fmt.Fprint(w, "proxied")
 	}))
+	destination.EnableHTTP2 = true
+	destination.StartTLS()
 	defer destination.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(destination.Certificate())

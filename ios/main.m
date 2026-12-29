@@ -50,6 +50,17 @@ static UILabel *Label(NSString *text, CGFloat size, UIColor *color) {
 
 static char PlaybackStatus;
 
+@interface PBTab : NSObject
+@property (nonatomic, strong) UIWebView *page;
+@property (nonatomic, strong) NSURL *savedURL;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic) CGPoint offset;
+@property (nonatomic) BOOL restoring;
+@property (nonatomic) NSUInteger lastUse;
+@end
+@implementation PBTab
+@end
+
 @interface Browser : UIViewController <UIWebViewDelegate, UITextFieldDelegate>
 @property (nonatomic, strong) UIWebView *web;
 @property (nonatomic, strong) UITextField *address;
@@ -58,7 +69,11 @@ static char PlaybackStatus;
 @property (nonatomic, strong) UIStackView *welcome;
 @property (nonatomic) BOOL ready, registered;
 @property (nonatomic, copy) NSArray<NSDictionary *> *nodes;
-@property (nonatomic, strong) NSMutableArray<UIWebView *> *tabs;
+@property (nonatomic, strong) NSMutableArray<PBTab *> *tabs;
+@property (nonatomic) NSUInteger tabClock;
+@property (nonatomic, strong) NSURL *backupStream;
+@property (nonatomic, strong) dispatch_queue_t storage;
+@property (nonatomic) BOOL switching;
 @property (nonatomic, strong) UIButton *tabButton, *menuButton, *playButton;
 @property (nonatomic, strong) AVPlayerViewController *streamScreen;
 @property (nonatomic) unsigned long long playbackID;
@@ -143,27 +158,55 @@ static char PlaybackStatus;
         [self.welcome.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
         [self.welcome.widthAnchor constraintEqualToConstant:360]
     ]];
-    [self applyNodes:[self parseNodes:ReadNode()][@"nodes"] persist:NO];
+    self.storage = dispatch_queue_create("app.padbrowser.storage", DISPATCH_QUEUE_SERIAL);
+    self.status.text = @"正在读取节点…";
+    self.view.userInteractionEnabled = NO;
+    dispatch_async(self.storage, ^{
+        NSArray *nodes = [self parseNodes:ReadNode()][@"nodes"];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self applyNodes:nodes persist:NO note:nil]; });
+    });
 }
 - (NSDictionary *)parseNodes:(NSString *)text {
     char *raw = PBParseLinks((char *)(text ?: @"").UTF8String);
     NSData *data = [NSData dataWithBytesNoCopy:raw length:strlen(raw) freeWhenDone:YES];
     return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 }
-- (BOOL)applyNodes:(NSArray *)nodes persist:(BOOL)save {
-    if (!self.registered) {self.status.text = @"无法注册请求处理器，已停止浏览"; return NO;}
+- (void)applyNodes:(NSArray *)nodes persist:(BOOL)save note:(NSString *)note {
+    if (!self.registered) { self.status.text = @"无法注册请求处理器，已停止浏览"; return; }
     NSString *link = nodes.firstObject[@"link"];
     BOOL changed = !self.tabs.count || ![link isEqual:self.nodes.firstObject[@"link"]];
+    self.view.userInteractionEnabled = NO;
     if (changed) {
-        char *err = PBConfigure((char *)link.UTF8String);
-        if (err) { self.status.text = [NSString stringWithUTF8String:err]; free(err); return NO; }
-        [self resetVerification];
-        [self stopStream];
-        for (UIWebView *page in self.tabs) [page stopLoading];
+        self.switching = YES;
+        [self resetVerification]; [self stopStream];
+        [ProxyProtocol resetSession:YES];
+        for (PBTab *tab in self.tabs) [tab.page stopLoading];
+        if (self.downloadID) {
+            PBCancel(self.downloadID); self.downloadID = 0;
+            [self.progressTimer invalidate]; self.progressTimer = nil;
+        }
     }
+    self.status.text = @"正在配置节点…";
+    dispatch_async(self.storage, ^{
+        char *error = changed ? PBConfigure((char *)link.UTF8String) : NULL;
+        NSString *failure = error ? [NSString stringWithUTF8String:error] : nil;
+        free(error);
+        BOOL stored = !save || failure || StoreNode(nodes.count ? [[nodes valueForKey:@"link"] componentsJoinedByString:@"\n"] : nil);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.view.userInteractionEnabled = YES; self.switching = NO;
+            if (changed) [ProxyProtocol resumeSession];
+            if (failure && self.tabs.count) { self.status.text = failure; return; }
+            [self displayNodes:failure ? @[] : nodes];
+            if (failure) self.status.text = failure;
+            else if (!stored) self.status.text = @"钥匙串写入失败，变更仅本次有效";
+            else if (note) { self.status.text = note; [self nodeList:note]; }
+        });
+    });
+}
+- (void)displayNodes:(NSArray *)nodes {
     self.nodes = nodes.copy; self.ready = nodes.count > 0;
     if (!self.ready) {
-        for (UIWebView *page in self.tabs) {page.delegate = nil; [page removeFromSuperview];}
+        for (PBTab *tab in self.tabs) {tab.page.delegate = nil; [tab.page removeFromSuperview];}
         [self.tabs removeAllObjects]; self.web = nil;
     }
     if (!self.tabs.count) [self newTab];
@@ -171,24 +214,26 @@ static char PlaybackStatus;
     [self.action setTitle:self.ready ? @"检查出口 IP" : @"从剪贴板导入" forState:UIControlStateNormal];
     [self updateButtons];
     self.status.text = self.ready ? [NSString stringWithFormat:@"%@ · 已选中，刷新页面后生效",self.nodes.firstObject[@"title"]] : @"未配置节点 · 禁止直连回退";
-    if (save && !StoreNode(self.ready ? [[nodes valueForKey:@"link"] componentsJoinedByString:@"\n"] : nil)) {
-        self.status.text = @"钥匙串写入失败，变更仅本次有效";
-        return NO;
-    }
-    return YES;
+
 }
 - (void)primaryAction { if (self.ready) [self checkIP]; else [self importClipboard]; }
 - (void)importClipboard {
     NSString *text = UIPasteboard.generalPasteboard.string;
     if (!text.length || text.length > 500000) {self.status.text = @"请先复制一条或多条 vless:// 链接，每行一条";return;}
     NSString *existing = [[self.nodes valueForKey:@"link"] componentsJoinedByString:@"\n"] ?: @"";
-    NSDictionary *parsed = [self parseNodes:[NSString stringWithFormat:@"%@\n%@",existing,text]];
-    NSArray *items = parsed[@"nodes"];
-    NSUInteger added = items.count - self.nodes.count;
-    if (added && ![self applyNodes:items persist:YES]) return;
-    NSString *note = [NSString stringWithFormat:@"新导入 %lu 个，重复 %@ 个，无效 %@ 个。%@",(unsigned long)added,parsed[@"duplicates"],parsed[@"invalid"],parsed[@"error"] ?: @""];
-    self.status.text = note;
-    if (added) [self nodeList:note];
+    self.view.userInteractionEnabled = NO;
+    self.status.text = @"正在导入…";
+    dispatch_async(self.storage, ^{
+        NSDictionary *parsed = [self parseNodes:[NSString stringWithFormat:@"%@\n%@",existing,text]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.view.userInteractionEnabled = YES;
+            NSArray *items = parsed[@"nodes"];
+            NSUInteger added = items.count > self.nodes.count ? items.count - self.nodes.count : 0;
+            NSString *note = [NSString stringWithFormat:@"新导入 %lu 个，重复 %@ 个，无效 %@ 个。%@",(unsigned long)added,parsed[@"duplicates"],parsed[@"invalid"],parsed[@"error"] ?: @""];
+            if (added) [self applyNodes:items persist:YES note:note];
+            else self.status.text = note;
+        });
+    });
 }
 - (void)settings { [self nodeList:nil]; }
 - (void)nodeList:(NSString *)note {
@@ -206,21 +251,24 @@ static char PlaybackStatus;
         if (i == 0) return;
         NSMutableArray *updated = self.nodes.mutableCopy;
         NSDictionary *selected = updated[i]; [updated removeObjectAtIndex:i]; [updated insertObject:selected atIndex:0];
-        [self applyNodes:updated persist:YES];
+        [self applyNodes:updated persist:YES note:nil];
     };
     list.deleteRow = ^(NSDictionary *row){
         NSMutableArray *updated = self.nodes.mutableCopy;
         [updated removeObjectAtIndex:[row[@"index"] unsignedIntegerValue]];
-        [self applyNodes:updated persist:YES];
+        [self applyNodes:updated persist:YES note:nil];
     };
     [list showIn:self];
 }
 - (void)clearCookies {
     [self resetVerification];
     [self stopStream];
+    [ProxyProtocol resetSession:YES];
+    for (PBTab *tab in self.tabs) [tab.page stopLoading];
     NSHTTPCookieStorage *jar = NSHTTPCookieStorage.sharedHTTPCookieStorage;
     for (NSHTTPCookie *c in jar.cookies) [jar deleteCookie:c];
     [NSURLCache.sharedURLCache removeAllCachedResponses];
+    [ProxyProtocol resumeSession];
     self.status.text = @"已清除 Cookie 和网络缓存";
 }
 - (void)open:(NSURL *)url {
@@ -230,7 +278,7 @@ static char PlaybackStatus;
     }
     if ([self isStream:url]) { [self offerStream:url]; return; }
     self.welcome.hidden = YES; self.web.hidden = NO;
-    [self.web loadRequest:[NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:45]];
+    [self.web loadRequest:[NSURLRequest requestWithURL:url cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:45]];
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)field {
     [field resignFirstResponder];
@@ -260,7 +308,7 @@ static char PlaybackStatus;
     [self.reload setTitle:self.web.loading ? @"停止" : @"刷新" forState:UIControlStateNormal];
 }
 - (BOOL)webView:(UIWebView *)view shouldStartLoadWithRequest:(NSURLRequest *)r navigationType:(UIWebViewNavigationType)type {
-    if (!self.ready || ![ProxyProtocol canInitWithRequest:r] || r.URL.user) return NO;
+    if (self.switching || !self.ready || ![ProxyProtocol canInitWithRequest:r] || r.URL.user) return NO;
     if (view != self.web) return YES;
     BOOL clicked = type == UIWebViewNavigationTypeLinkClicked;
     BOOL mainFrame = !r.mainDocumentURL || [r.URL isEqual:r.mainDocumentURL];
@@ -303,7 +351,17 @@ static char PlaybackStatus;
         });
         if (taps.length) [view stringByEvaluatingJavaScriptFromString:taps];
     }
-    if (!view.loading && host.length && !accountPage) [self record:view key:@"History"];
+    if (!view.loading && host.length) {
+        PBTab *tab = [self tabFor:view];
+        if (tab.restoring && [tab.savedURL isEqual:view.request.URL]) {
+            CGFloat maxY = MAX(0, view.scrollView.contentSize.height - view.scrollView.bounds.size.height);
+            [view.scrollView setContentOffset:CGPointMake(0, MIN(maxY, tab.offset.y)) animated:NO];
+        }
+        tab.restoring = NO; tab.savedURL = nil;
+        tab.title = accountPage ? host : [self titleFor:view];
+        if (!accountPage && tab) [self record:view key:@"History"];
+        if (view != self.web) dispatch_async(dispatch_get_main_queue(), ^{ [self trimTabs:NO]; });
+    }
     if (view != self.web) return;
     [self updateButtons];
     if (view.loading || view.hidden) return;
@@ -317,9 +375,45 @@ static char PlaybackStatus;
     self.status.text = error.localizedDescription;
 }
 
-// Tabs stay in memory. Keep a hard cap for the A7 iPad's memory budget.
+// Keep up to five logical tabs. Only discard reloadable background GETs;
+// protect form submissions, editable pages and the active page.
+- (PBTab *)tabFor:(UIWebView *)page {
+    for (PBTab *tab in self.tabs) if (tab.page == page) return tab;
+    return nil;
+}
+- (void)trimTabs:(BOOL)pressure {
+    PBTab *recent = nil;
+    for (PBTab *tab in self.tabs) {
+        if (tab.page && tab.page != self.web && tab.lastUse > recent.lastUse) recent = tab;
+    }
+    for (PBTab *tab in self.tabs) {
+        UIWebView *page = tab.page;
+        if (!page || page == self.web || (!pressure && (tab == recent || page.loading))) continue;
+        NSURLRequest *r = page.request;
+        if (r.URL) {
+            if (![r.HTTPMethod isEqual:@"GET"] || r.HTTPBodyStream || r.HTTPBody.length || [self isStream:r.URL]) continue;
+            NSString *safe = [page stringByEvaluatingJavaScriptFromString:
+                @"(function(){var a=document.querySelectorAll('input,textarea,option,[contenteditable]');"
+                 "for(var i=0;i<a.length;i++){var e=a[i];if(e.isContentEditable||e.selected!==e.defaultSelected||"
+                 "(e.tagName!=='OPTION'&&e.value!==e.defaultValue)||e.checked!==e.defaultChecked)return 'no';}"
+                 "return 'yes';})()"];
+
+            if (![safe isEqual:@"yes"]) continue;
+            tab.savedURL = r.URL; tab.offset = page.scrollView.contentOffset;
+        }
+        page.delegate = nil; [page stopLoading]; [page removeFromSuperview]; tab.page = nil;
+    }
+}
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    [self trimTabs:YES]; [ProxyProtocol purgeCache];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ PBMemoryWarning(); });
+}
 - (void)newTab {
-    if (self.tabs.count >= 5) {self.status.text = @"最多 5 个标签，请先左滑关闭一个"; return;}
+    if (self.tabs.count >= 5) { self.status.text = @"最多 5 个标签，请先左滑关闭一个"; return; }
+    PBTab *tab = [PBTab new]; [self.tabs addObject:tab]; [self selectTab:tab];
+}
+- (UIWebView *)createPage {
     UIWebView *page = [[UIWebView alloc] initWithFrame:CGRectZero];
     // Read WebKit's own UA on a fresh, empty document, never from site script.
     if (!self.browserAgent.length) self.browserAgent = [page stringByEvaluatingJavaScriptFromString:@"navigator.userAgent"];
@@ -335,22 +429,26 @@ static char PlaybackStatus;
         [page.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
         [page.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor]
     ]];
-    [self.tabs addObject:page]; [self selectTab:page];
+    return page;
 }
-- (void)selectTab:(UIWebView *)page {
-    [self endFind];
-    self.web.hidden = YES; self.web = page;
-    self.web.hidden = !page.request.URL; self.welcome.hidden = !self.web.hidden;
-    self.address.text = page.request.URL.absoluteString;
-    self.status.text = page.request.URL.host ?: @"新标签页";
+- (void)selectTab:(PBTab *)tab {
+    [self endFind]; self.web.hidden = YES;
+    BOOL revive = !tab.page && tab.savedURL && self.ready;
+    if (!tab.page) tab.page = [self createPage];
+    self.web = tab.page; tab.lastUse = ++self.tabClock;
+    NSURL *url = revive ? tab.savedURL : self.web.request.URL;
+    self.web.hidden = !url; self.welcome.hidden = !self.web.hidden;
+    self.address.text = url.absoluteString;
+    self.status.text = url.host ?: @"新标签页";
     [self.tabButton setTitle:[NSString stringWithFormat:@"标签 %lu",(unsigned long)self.tabs.count] forState:UIControlStateNormal];
-    [self updateButtons];
+    if (revive) { tab.restoring = YES; [self.web loadRequest:[NSURLRequest requestWithURL:url]]; }
+    [self trimTabs:NO]; [self updateButtons];
 }
-- (void)closeTab:(UIWebView *)page {
-    page.delegate = nil; [page stopLoading]; [page removeFromSuperview];
-    [self.tabs removeObject:page];
+- (void)closeTab:(PBTab *)tab {
+    tab.page.delegate = nil; [tab.page stopLoading]; [tab.page removeFromSuperview];
+    [self.tabs removeObject:tab];
     if (!self.tabs.count) [self newTab];
-    else [self selectTab:page == self.web ? self.tabs.lastObject : self.web];
+    else [self selectTab:[self tabFor:self.web] ?: self.tabs.lastObject];
 }
 - (NSString *)titleFor:(UIWebView *)page {
     NSString *title = [page stringByEvaluatingJavaScriptFromString:@"document.title"];
@@ -360,7 +458,12 @@ static char PlaybackStatus;
     [self.view endEditing:YES];
     BrowserList *list = [BrowserList new]; list.title = @"标签页 · 左滑关闭";
     NSMutableArray *rows = [NSMutableArray array];
-    for (UIWebView *page in self.tabs) [rows addObject:@{@"title":[self titleFor:page],@"url":page.request.URL.absoluteString ?: @"",@"page":page,@"active":@(page == self.web)}];
+    for (PBTab *tab in self.tabs) {
+        NSURL *url = tab.page.request.URL ?: tab.savedURL;
+        NSString *title = tab.title ?: url.host ?: @"新标签页";
+        if (!tab.page && tab.savedURL) title = [@"休眠 · " stringByAppendingString:title];
+        [rows addObject:@{@"title":title,@"url":url.absoluteString ?: @"",@"page":tab,@"active":@(tab.page == self.web)}];
+    }
     list.rows = rows; list.extraTitle = @"新建"; list.extra = ^{ [self newTab]; };
     list.selectRow = ^(NSDictionary *row){ [self selectTab:row[@"page"]]; };
     list.deleteRow = ^(NSDictionary *row){ [self closeTab:row[@"page"]]; };
@@ -370,46 +473,64 @@ static char PlaybackStatus;
 - (void)record:(UIWebView *)page key:(NSString *)key {
     NSString *url = page.request.URL.absoluteString;
     if (!url.length || url.length > 4096 || page.request.URL.user) return;
-    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    NSMutableArray *rows = [prefs arrayForKey:key].mutableCopy ?: [NSMutableArray array];
-    for (NSDictionary *old in rows.copy) if ([old[@"url"] isEqual:url]) [rows removeObject:old];
-    NSString *time = [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle];
-    [rows insertObject:@{@"title":[self titleFor:page], @"url":url,
-        @"detail":[key isEqual:@"History"] ? [NSString stringWithFormat:@"%@ · %@",time,url] : url} atIndex:0];
-    if ([key isEqual:@"History"] && rows.count > 250) [rows removeLastObject];
-    [prefs setObject:rows forKey:key];
+    NSString *title = [self tabFor:page].title ?: [self titleFor:page];
+    dispatch_async(self.storage, ^{
+        NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+        NSMutableArray *rows = [prefs arrayForKey:key].mutableCopy ?: [NSMutableArray array];
+        NSUInteger i = [[rows valueForKey:@"url"] indexOfObject:url];
+        if (i != NSNotFound) [rows removeObjectAtIndex:i];
+        NSString *time = [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle];
+        [rows insertObject:@{@"title":title, @"url":url,
+            @"detail":[key isEqual:@"History"] ? [NSString stringWithFormat:@"%@ · %@",time,url] : url} atIndex:0];
+        if ([key isEqual:@"History"] && rows.count > 250) [rows removeLastObject];
+        [prefs setObject:rows forKey:key];
+    });
 }
 - (void)library:(NSString *)key {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    BrowserList *list = [BrowserList new];
-    BOOL history = [key isEqual:@"History"];
-    list.title = history ? @"历史记录 · 左滑删除" : @"书签 · 左滑删除";
-    list.rows = [prefs arrayForKey:key] ?: @[];
-    list.selectRow = ^(NSDictionary *row){[self open:[NSURL URLWithString:row[@"url"]]];};
-    list.deleteRow = ^(NSDictionary *row){
-        NSMutableArray *rows = [prefs arrayForKey:key].mutableCopy;
-        [rows removeObject:row]; [prefs setObject:rows forKey:key];
-    };
-    if (history) {
-        list.extraTitle = @"清空";
-        list.extra = ^{ [prefs removeObjectForKey:key]; self.status.text = @"历史记录已清空"; };
-    }
-    [list showIn:self];
+    dispatch_async(self.storage, ^{
+        NSArray *items = [prefs arrayForKey:key] ?: @[];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.presentedViewController) return;
+            BrowserList *list = [BrowserList new];
+            BOOL history = [key isEqual:@"History"];
+            list.title = history ? @"历史记录 · 左滑删除" : @"书签 · 左滑删除";
+            list.rows = items;
+            list.selectRow = ^(NSDictionary *row){[self open:[NSURL URLWithString:row[@"url"]]];};
+            list.deleteRow = ^(NSDictionary *row){
+                dispatch_async(self.storage, ^{
+                    NSMutableArray *rows = [prefs arrayForKey:key].mutableCopy;
+                    [rows removeObject:row]; [prefs setObject:rows forKey:key];
+                });
+            };
+            if (history) {
+                list.extraTitle = @"清空";
+                list.extra = ^{
+                    dispatch_async(self.storage, ^{ [prefs removeObjectForKey:key]; });
+                    self.status.text = @"历史记录已清空";
+                };
+            }
+            [list showIn:self];
+        });
+    });
 }
 - (void)findFirst { [self find:0]; }
 - (void)findNext { [self find:1]; }
 - (void)findPrev { [self find:-1]; }
 - (void)find:(NSInteger)direction {
     [self.term resignFirstResponder]; if (!self.term.text.length) return;
-    NSString *path = [NSBundle.mainBundle pathForResource:@"find" ofType:@"js"];
-    NSString *fn = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    static NSString *fn; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [NSBundle.mainBundle pathForResource:@"find" ofType:@"js"];
+        fn = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    });
     NSData *args = [NSJSONSerialization dataWithJSONObject:@[self.term.text,@(direction)] options:0 error:nil];
     NSString *json = [[NSString alloc] initWithData:args encoding:NSUTF8StringEncoding];
     NSString *js = [NSString stringWithFormat:@"%@.apply(null,%@)",fn,json];
     self.status.text = [self.web stringByEvaluatingJavaScriptFromString:js] ?: @"当前页面不支持查找";
 }
 - (void)endFind {
-    if (!self.findBar.hidden) [self.web stringByEvaluatingJavaScriptFromString:@"window.getSelection().removeAllRanges()"];
+    if (!self.findBar.hidden) [self.web stringByEvaluatingJavaScriptFromString:@"window.getSelection().removeAllRanges();if(window.__padFind){window.__padFind.observer.disconnect();delete window.__padFind;}"];
     self.findBar.hidden = YES; [self.term resignFirstResponder]; self.term.text = @"";
 }
 - (void)presentSheet:(UIAlertController *)sheet {
@@ -506,9 +627,10 @@ static char PlaybackStatus;
             NSArray *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:watch];
             if (cookies.count) cookie = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies][@"Cookie"] ?: @"";
         }
-        int verify = 0;
+        int verify = 0; char *alternate = NULL;
         char *raw = PBStartPlayback(ticket, (char *)url.absoluteString.UTF8String,
-            (char *)cookie.UTF8String, (char *)agent.UTF8String, &verify);
+            (char *)cookie.UTF8String, (char *)agent.UTF8String, &verify, &alternate);
+        NSString *backup = alternate ? [NSString stringWithUTF8String:alternate] : nil; free(alternate);
         NSString *result = [NSString stringWithUTF8String:raw]; free(raw);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ticket != self.playbackID) return;
@@ -519,7 +641,9 @@ static char PlaybackStatus;
                 return;
             }
             NSURL *local = [NSURL URLWithString:result];
-            [ProxyProtocol setPlaybackRoot:local.URLByDeletingLastPathComponent];
+            NSURL *root = local.URLByDeletingLastPathComponent;
+            [ProxyProtocol setPlaybackRoot:root];
+            self.backupStream = [backup hasPrefix:root.absoluteString] ? [NSURL URLWithString:backup] : nil;
             AVPlayerViewController *screen = [AVPlayerViewController new];
             screen.modalPresentationStyle = UIModalPresentationFullScreen;
             screen.allowsPictureInPicturePlayback = NO;
@@ -533,7 +657,18 @@ static char PlaybackStatus;
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context != &PlaybackStatus) { [super observeValueForKeyPath:keyPath ofObject:object change:change context:context]; return; }
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (object != self.streamScreen.player.currentItem || [(AVPlayerItem *)object status] != AVPlayerItemStatusFailed) return;
+        AVPlayer *player = self.streamScreen.player;
+        if (object != player.currentItem) return;
+        if (player.currentItem.status == AVPlayerItemStatusReadyToPlay) self.backupStream = nil;
+        if (player.currentItem.status != AVPlayerItemStatusFailed) return;
+        if (self.backupStream) {
+            AVPlayerItem *next = [AVPlayerItem playerItemWithURL:self.backupStream];
+            self.backupStream = nil;
+            [player.currentItem removeObserver:self forKeyPath:@"status" context:&PlaybackStatus];
+            [player replaceCurrentItemWithPlayerItem:next];
+            [next addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial|NSKeyValueObservingOptionNew context:&PlaybackStatus];
+            [player play]; return;
+        }
         self.status.text = @"无法在线播放：正片流不可用、节点受限或系统不支持该格式";
         [self.streamScreen dismissViewControllerAnimated:YES completion:nil];
         [self stopStream];
@@ -543,7 +678,7 @@ static char PlaybackStatus;
     if (!self.playbackID) return;
     [self.streamScreen.player.currentItem removeObserver:self forKeyPath:@"status" context:&PlaybackStatus];
     [self.streamScreen.player pause];
-    self.streamScreen.player = nil; self.streamScreen = nil;
+    self.backupStream = nil; self.streamScreen.player = nil; self.streamScreen = nil;
     PBCancel(self.playbackID); self.playbackID = 0;
     [ProxyProtocol setPlaybackRoot:nil];
     [self.playButton setTitle:@"播放" forState:UIControlStateNormal];
@@ -562,6 +697,7 @@ static char PlaybackStatus;
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"网页广告拦截" message:note preferredStyle:UIAlertControllerStyleActionSheet];
     [self addTo:sheet title:disabled ? @"开启广告拦截" : @"关闭广告拦截" block:^{
         [prefs setBool:!disabled forKey:@"DisableAdBlock"];
+        [ProxyProtocol purgeCache];
         self.status.text = disabled ? @"已开启广告拦截 · 请刷新网页" : @"已关闭广告拦截 · 请刷新网页";
     }];
     if (!disabled && host.length) {
@@ -592,12 +728,21 @@ static char PlaybackStatus;
     [self addTo:sheet title:@"书签" block:^{[self library:@"Bookmarks"];}];
     [self addTo:sheet title:@"历史记录" block:^{[self library:@"History"];}];
     [self addTo:sheet title:@"下载管理" block:^{[self downloads];}];
+    [self addTo:sheet title:@"性能统计" block:^{
+        char *raw = PBStats(); NSString *stats = [NSString stringWithUTF8String:raw]; free(raw);
+        NSUInteger live = 0; for (PBTab *tab in self.tabs) if (tab.page) live++;
+        NSString *info = [stats stringByAppendingFormat:@"\n静态缓存命中：%lu\n驻留标签：%lu / %lu",(unsigned long)ProxyProtocol.cacheHits,(unsigned long)live,(unsigned long)self.tabs.count];
+        [self presentSheet:[UIAlertController alertControllerWithTitle:@"本次运行" message:info preferredStyle:UIAlertControllerStyleAlert]];
+    }];
     [self addTo:sheet title:@"清除 Cookie 和缓存" block:^{[self clearCookies];}];
     [self presentSheet:sheet];
 }
 
 - (void)links {
-    NSString *js = @"JSON.stringify(Array.prototype.slice.call(document.querySelectorAll('video,video source,a[href]'),0,500).map(function(e){return [e.href||e.currentSrc||e.src||'',(e.innerText||e.title||e.tagName).trim().slice(0,100)];}))";
+    NSString *js = @"(function(){var links=[],e,walk=document.createTreeWalker(document,NodeFilter.SHOW_ELEMENT);"
+                    "while(links.length<500&&(e=walk.nextNode())){if(!e.matches('video,video source,a[href]'))continue;"
+                    "var u=e.href||e.currentSrc||e.src||'';if(typeof u==='string'&&u.length<=16384)"
+                    "links.push([u,(e.textContent||e.title||e.tagName).trim().slice(0,100)]);}return JSON.stringify(links);})()";
     NSString *result = [self.web stringByEvaluatingJavaScriptFromString:js];
     if (!result.length) {self.status.text = @"当前页面没有可用链接";return;}
     NSArray *items = [NSJSONSerialization JSONObjectWithData:[result dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
@@ -644,6 +789,14 @@ static char PlaybackStatus;
     [self presentViewController:player animated:YES completion:^{[player.player play];}];
 }
 - (void)downloads {
+    dispatch_async(self.storage, ^{
+        NSArray *rows = [self downloadRows];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.presentedViewController) [self showDownloads:rows];
+        });
+    });
+}
+- (NSArray *)downloadRows {
     NSFileManager *fs = NSFileManager.defaultManager;
     NSArray *files = [fs contentsOfDirectoryAtURL:self.downloadDir includingPropertiesForKeys:@[NSURLFileSizeKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
     NSMutableArray *rows = [NSMutableArray array];
@@ -651,8 +804,12 @@ static char PlaybackStatus;
         NSNumber *size = nil; [file getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
         [rows addObject:@{@"title":file.lastPathComponent,@"file":file,@"detail":[NSByteCountFormatter stringFromByteCount:size.longLongValue countStyle:NSByteCountFormatterCountStyleFile]}];
     }
+    return rows;
+}
+- (void)showDownloads:(NSArray *)rows {
+    NSFileManager *fs = NSFileManager.defaultManager;
     BrowserList *list = [BrowserList new]; list.title = @"下载 · 左滑删除"; list.rows = rows;
-    list.deleteRow = ^(NSDictionary *row){ [fs removeItemAtURL:row[@"file"] error:nil]; };
+    list.deleteRow = ^(NSDictionary *row){ dispatch_async(self.storage, ^{ [fs removeItemAtURL:row[@"file"] error:nil]; }); };
     list.selectRow = ^(NSDictionary *row){
         NSURL *file = row[@"file"];
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:file.lastPathComponent message:nil preferredStyle:UIAlertControllerStyleActionSheet];
@@ -667,7 +824,8 @@ static char PlaybackStatus;
     };
     if (self.downloadID) {
         list.extraTitle = @"取消当前下载";
-        list.extra = ^{PBCancel(self.downloadID); self.status.text = @"正在取消…";};
+        unsigned long long ticket = self.downloadID;
+        list.extra = ^{ if (self.downloadID == ticket) { PBCancel(ticket); self.status.text = @"正在取消…"; } };
     } else {
         list.extraTitle = @"新建";
         list.extra = ^{[self offerDownload:nil];};
@@ -703,6 +861,7 @@ static char PlaybackStatus;
         NSString *message = err ? [NSString stringWithUTF8String:err] : nil; free(err);
         if (!message && ![fs moveItemAtURL:stage toURL:file error:nil]) {message = @"保存失败"; [fs removeItemAtURL:stage error:nil];}
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (ticket != self.downloadID) return;
             [self.progressTimer invalidate]; self.progressTimer = nil; self.downloadID = 0;
             self.status.text = message ?: [@"下载完成：" stringByAppendingString:file.lastPathComponent];
             if (!message && [self isMovie:file] && !self.presentedViewController) [self play:file];

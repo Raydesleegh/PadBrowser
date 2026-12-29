@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -48,14 +50,21 @@ var sockets = struct {
 
 func (s *socket) stop(id string) {
 	sockets.Lock()
-	defer sockets.Unlock()
 	if sockets.items[id] != s {
+		sockets.Unlock()
 		return
 	}
 	delete(sockets.items, id)
 	close(s.done)
 	s.timer.Stop()
-	s.conn.Close()
+	sockets.Unlock()
+	// Abort blocked TLS writes without waiting for close_notify on a pipe
+	// that cannot enforce write deadlines.
+	if tlsConn, ok := s.conn.UnderlyingConn().(*tls.Conn); ok {
+		tlsConn.NetConn().Close()
+	} else {
+		s.conn.Close()
+	}
 }
 func (s *socket) read() {
 	defer close(s.frames)
@@ -103,12 +112,11 @@ func socketRequest(ctx context.Context, tr http.RoundTripper, r *http.Request, b
 		if err != nil || dest.User != nil || dest.Fragment != "" || dest.Host != r.URL.Host || dest.Scheme != "ws"+r.URL.Scheme[4:] {
 			return socketReply(403, nil)
 		}
-		dialer := websocket.Dialer{NetDialContext: transport.DialContext, TLSClientConfig: transport.TLSClientConfig, HandshakeTimeout: 12 * time.Second, Subprotocols: req.Protocols}
 		h := http.Header{"Origin": {origin}}
 		if c := r.Header.Get("Cookie"); c != "" {
 			h.Set("Cookie", c)
 		}
-		conn, res, err := dialer.DialContext(ctx, req.URL, h)
+		conn, res, err := dialSocket(ctx, transport, req.URL, h, req.Protocols)
 		if res != nil {
 			res.Body.Close()
 		}
@@ -121,9 +129,9 @@ func socketRequest(ctx context.Context, tr http.RoundTripper, r *http.Request, b
 			return socketReply(500, nil)
 		}
 		id := hex.EncodeToString(token[:])
-		sock := &socket{origin: origin, conn: conn, frames: make(chan frame, 4), done: make(chan struct{})}
+		sock := &socket{origin: origin, conn: conn, frames: make(chan frame, 2), done: make(chan struct{})}
 		sockets.Lock()
-		if len(sockets.items) >= 6 {
+		if ctx.Err() != nil || len(sockets.items) >= 6 {
 			sockets.Unlock()
 			conn.Close()
 			return socketReply(429, nil)
@@ -152,11 +160,47 @@ func socketRequest(ctx context.Context, tr http.RoundTripper, r *http.Request, b
 			kind = websocket.BinaryMessage
 		}
 		sock.write.Lock()
-		err := sock.conn.WriteMessage(kind, body)
+		write, cancel := context.WithTimeout(ctx, 12*time.Second)
+		stop := context.AfterFunc(write, func() { sock.stop(id) })
+		err := write.Err()
+		if err == nil {
+			err = sock.conn.WriteMessage(kind, body)
+		}
+		stop()
+		cancel()
 		sock.write.Unlock()
 		if err != nil {
 			sock.stop(id)
 			return socketReply(502, nil)
+		}
+	case "poll":
+		// iOS runs these on a dedicated queue, not the four page workers.
+		timer := time.NewTimer(8 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return socketReply(408, nil)
+		case <-sock.done:
+			return socketReply(410, nil)
+		case <-timer.C:
+		case f, open := <-sock.frames:
+			if !open {
+				sock.stop(id)
+				return socketReply(410, nil)
+			}
+			batch := []frame{f}
+			for len(batch) < 3 && len(f.Data) < 64<<10 {
+				select {
+				case f, open = <-sock.frames:
+					if !open {
+						return socketReply(200, batch)
+					}
+					batch = append(batch, f)
+				default:
+					return socketReply(200, batch)
+				}
+			}
+			return socketReply(200, batch)
 		}
 	case "read":
 		select {
@@ -183,4 +227,36 @@ func closeSockets() {
 	for id, s := range items {
 		s.stop(id)
 	}
+}
+
+// core.Dial returns a pipe whose deadline setters are no-ops. Explicitly
+// interrupt the HTTP upgrade, then detach before cancelling the open request.
+func dialSocket(parent context.Context, tr *http.Transport, address string, h http.Header, protocols []string) (*websocket.Conn, *http.Response, error) {
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	defer cancel()
+	// Clone synchronizes with net/http's lazy HTTP/2 configuration. Never
+	// negotiate h2 for the separate WebSocket HTTP/1.1 upgrade connection.
+	cfg := tr.Clone().TLSClientConfig
+	if cfg != nil {
+		cfg.NextProtos = []string{"http/1.1"}
+	}
+	var detach func() bool
+	d := websocket.Dialer{TLSClientConfig: cfg, Subprotocols: protocols, NetDialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+		conn, err := tr.DialContext(c, network, addr)
+		if err == nil {
+			detach = context.AfterFunc(ctx, func() { conn.Close() })
+		}
+		return conn, err
+	}}
+	conn, res, err := d.DialContext(ctx, address, h)
+	if detach != nil {
+		detach()
+	}
+	if ctx.Err() != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, res, ctx.Err()
+	}
+	return conn, res, err
 }

@@ -6,7 +6,33 @@ on:
 permissions:
   contents: read
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.12'
+          cache-dependency-path: engine/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check browser adapters
+        run: node scripts/youtube_test.js && node scripts/browser_test.js
+      - name: Install media tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Verify engine, media and allocation budgets
+        working-directory: engine
+        run: |
+          go vet -mod=readonly ./...
+          PADBROWSER_MEDIA_TEST=1 go test -mod=readonly -timeout=90s -count=1 ./...
+          go test -mod=readonly -race -timeout=60s -run 'Test(Upgrade|Incremental|StreamFallback|LiveWindow|Socket|StaticCache|StreamLimit)' ./...
+          go test -mod=readonly -run '^$' -bench BenchmarkWebStream -benchmem -benchtime=5x ./...
   build:
+    needs: check
     runs-on: macos-15
     timeout-minutes: 25
     steps:

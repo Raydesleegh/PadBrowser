@@ -128,7 +128,8 @@ func start(link string) (*session, error) {
 			return core.Dial(ctx, instance, target)
 		},
 		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 25 * time.Second,
-		IdleConnTimeout: 30 * time.Second, MaxIdleConns: 10, MaxConnsPerHost: 4,
+		ForceAttemptHTTP2: true, IdleConnTimeout: 60 * time.Second,
+		MaxIdleConns: 16, MaxIdleConnsPerHost: 4, MaxConnsPerHost: 4,
 		MaxResponseHeaderBytes: 128 << 10,
 	}
 	return &session{ctx, cancel, instance, transport}, nil

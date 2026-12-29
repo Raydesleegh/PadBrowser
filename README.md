@@ -17,7 +17,7 @@
 
 3. 在 GitHub 仓库的 **Actions → PadBrowser IPA** 查看运行。推送到 `main` / `master` 自动触发，也可用 **Run workflow**。私有仓库的 macOS runner 消耗 Actions 额度，先检查账户可用额度和费用限制。
 4. 构建成功后在该次运行底部下载 **Artifacts → PadBrowser-iOS12-arm64**，先解压下载的 ZIP，得到 `PadBrowser.ipa`。不要再次解压 IPA。产物保留 7 天。构建不需上传任何 Apple 或节点凭据。
-5. 如构建失败，查看 `Test tunnel and build iPad IPA` 的第一条错误。工作流优先使用 Xcode 16.4，Go 固定 1.23.12。若有 Mac，可在安装完整 Xcode 后以同一 Go 版本运行 `bash scripts/build.sh`，产物为 `build/PadBrowser.ipa`。
+5. 如构建失败，先查看 `check`（Linux 测试）或 `build`（macOS 构建）中最先失败的步骤。工作流优先使用 Xcode 16.4，Go 固定 1.23.12。若有 Mac，可在安装完整 Xcode 后以同一 Go 版本运行 `bash scripts/build.sh`，产物为 `build/PadBrowser.ipa`。
 
 ## 2. Sideloadly 安装
 
@@ -95,5 +95,26 @@ vless://UUID@SERVER:PORT?encryption=none&flow=xtls-rprx-vision&security=reality&
 
 - iOS 12 的 WKWebView 没有 iOS 17 才引入的 [proxyConfigurations](https://developer.apple.com/documentation/webkit/wkwebsitedatastore/proxyconfigurations-cdc1)。本项目使用已弃用的 UIWebView + NSURLProtocol，Go 内的 Xray 仅配置一个 VLESS 出口，没有通用本地代理入站，也不需要 Network Extension 权限。在线播放期间会临时监听 `127.0.0.1` 的随机端口，使用每次播放独立的随机路径，仅供系统播放器读取已登记的媒体；HLS 清单内的资源也改写为本机路径，经现有节点请求。退出播放、切换节点或取消即停止。仅供个人测试，不适合 App Store。
 - 接管到的 HTTP(S) 请求失败不回退直连，网站 TLS 证书仍校验，单个网页资源和上传限制 10 MiB。**不是系统 VPN、无法保证 WebKit 的每种网络行为都被接管**。节点域名本身可能经本地 DNS 解析；网站、系统服务、预取等流量须实机验证。旧系统、旧根证书、旧 WebKit 和固定版本网络库存在兼容及安全限制，不建议用于支付、网银或敏感账号。
-- 通过附加 CSP 限制原生媒体、对象和原生 WebSocket；普通 HTML 注入一个同源适配脚本，使用 XHR 传送 WebSocket 帧，已支持基本文本和二进制消息（同主机、端口和对应协议，最多 6 路，单帧 1 MiB）。严格 CSP、跨域、实时性要求高的站点可能不工作。**不开放网页原生媒体直连，不支持 DRM、WebRTC、MSE、blob 视频或加密 HLS**。超长播放列表和长时间直播可能达到内存保护上限。不是 Chromium，不保证所有现代网页加载。
+- 通过附加 CSP 限制原生媒体、对象和原生 WebSocket；普通 HTML 注入一个同源适配脚本，使用 XHR 传送 WebSocket 帧，已支持基本文本和二进制消息（同主机、端口和对应协议，最多 6 路，单帧 1 MiB）。严格 CSP、跨域、实时性要求高的站点可能不工作。**不开放网页原生媒体直连，不支持 DRM、WebRTC、MSE、blob 视频或加密 HLS**。直播会回收旧分片地址，但超长或层级过多的清单仍可能达到保护上限。不是 Chromium，不保证所有现代网页加载。
 - 本地测试：在 `engine` 下用 Go 1.23.12 执行 `go test -mod=readonly ./...`。测试使用临时本机 Xray 服务端、TLS 测试站点、模拟节点与模拟 YouTube 响应，不访问私人节点。项目根目录运行 `node scripts/youtube_test.js` 可检查点击路由。安装 FFmpeg（含 libx264）和 FFprobe 后，在 `engine` 目录用 Git Bash 执行 `PADBROWSER_MEDIA_TEST=1 go test -mod=readonly -run TestStreamDecode -v` 可用生成的静音样片验证 MP4、HLS 实际解码及跳过广告段。以上不替代 Apple SDK 编译、Sideloadly 签名、真实 iOS 12 请求接管、YouTube 播放与 OCI 连通性验证。
+
+
+## 7. 低内存模式与验证
+
+- 逻辑标签最多 5 个。优先驻留当前页与最近使用的一个后台页，其他可重载 GET 页可显示为「休眠」。收到系统内存警告时也会尝试释放最近的后台页、静态缓存和空闲连接。非 GET、检测到编辑的页面等会跳过；这不是硬性两页限制。恢复休眠页会重新 GET 并尝试恢复滚动位置，**不保留原 DOM、页面内前进后退栈或全部脚本状态**，重要草稿请先保存。切换节点后恢复使用当前节点。
+- 「更多 → 性能统计」显示启动以来的网页响应数、HTTP/2 响应数、桥接数据量、缓存命中、驻留页数和 Go 堆大小；不记录 URL 或凭据。这不是进程总内存。Go 软内存目标为 64 MiB，不含 UIWebView、图片、播放器与原生内存。
+- 普通网页资源按最多 64 KiB 一块传给 WebKit，每个请求最多排队 3 块；普通 HTML 先看约 2 KiB 以保留 BOM 和 doctype。需要完整过滤的 YouTube 文档串行处理。网页 10 MiB 限制与 40 秒请求超时仍有效，不保证无限期 SSE。HTTP/2 由 HTTPS 协商，WebSocket 升级使用独立 HTTP/1.1 连接，消息改为批量长轮询。
+- 静态资源使用独立 NSURLCache（内存 8 MiB、磁盘 64 MiB、单项 1 MiB、最长一小时），限无查询参数且无 Cookie、认证、Range 等的 HTTPS GET，须显式 `public, max-age` 且无 Set-Cookie 或 Vary。首次使用、切换节点、调整广告设置、清除 Cookie 等会清除缓存。清除 Cookie 会取消进行中的网页请求和 WebSocket，不删除书签、历史、下载或网页本地存储。
+- YouTube 会先解析首份 HLS 清单，短时复用探测结果。首份不支持时探测同一响应内的合流 MP4；若已选 HLS 在 AVPlayer 就绪前失败，最多切换一次同一响应内的备用 MP4。后续分片、解码、网站接口和登录限制仍可能导致失败。清单请求超时 18 秒，媒体正文单次阻塞读取超时 20 秒。只对未开始转发、无 Retry-After 的 502/503/504 重试一次；直播跟踪当前和前两次清单的资源。
+
+本地回归（Git Bash，Go 1.23.12、Node 22、FFmpeg/FFprobe）：
+
+```bash
+node scripts/youtube_test.js && node scripts/browser_test.js
+cd engine
+go vet -mod=readonly ./...
+PADBROWSER_MEDIA_TEST=1 go test -mod=readonly -count=1 ./...
+go test -mod=readonly -run '^$' -bench BenchmarkWebStream -benchmem -benchtime=5x ./...
+```
+
+基准测量模拟普通图片及 HTML 的 Go 读取、注入、分块回调，使用计数接收端，不含网络、C/Objective-C 复制和渲染。Linux CI 另跑定向 `-race`。真机请对比冷/热加载，连续切换 5 个标签，检查表单、休眠恢复、播放取消与拖动、节点切换及清除 Cookie 后的状态；用 Instruments 的 Allocations、Time Profiler、Energy Log 测量实际内存和卡顿。iOS 12 兼容性优先，暂不直接替换 Go 或 Xray 版本；升级需要重新验证最低系统版本、隧道、取消与媒体兼容性。

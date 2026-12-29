@@ -2,20 +2,18 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"github.com/gorilla/websocket"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestSocket(t *testing.T) {
 	defer closeSockets()
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u := websocket.Upgrader{}
 		c, e := u.Upgrade(w, r, nil)
 		if e != nil {
@@ -27,6 +25,8 @@ func TestSocket(t *testing.T) {
 			c.WriteMessage(k, data)
 		}
 	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	defer server.Close()
 	tr := server.Client().Transport.(*http.Transport)
 	tr.DialContext = (&net.Dialer{}).DialContext
@@ -46,12 +46,9 @@ func TestSocket(t *testing.T) {
 	if c, _ := call("send"+suffix, "hello"); c != 200 {
 		t.Fatal("send failed")
 	}
-	for i := 0; i < 50; i++ {
-		_, b := call("read"+suffix, "")
-		if strings.Contains(b, base64.StdEncoding.EncodeToString([]byte("hello"))) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	code, reply = call("poll"+suffix, "")
+	var batch []frame
+	if code != 200 || json.Unmarshal([]byte(reply), &batch) != nil || len(batch) != 1 || string(batch[0].Data) != "hello" {
+		t.Fatal("missed echo", code, reply)
 	}
-	t.Fatal("missed echo")
 }

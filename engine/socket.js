@@ -26,6 +26,7 @@
             x.setRequestHeader('X-Pad-Socket', '1'); x.timeout = 18000;
             x.onerror = x.ontimeout = function () {finish(true);};
             x.onload = function () {
+                if (op === 'poll' && self.readyState !== 1) return;
                 if (x.status !== 200) return finish(true);
                 var reply;
                 try {reply = JSON.parse(x.responseText);} catch (e) {return finish(true);}
@@ -35,15 +36,18 @@
         }
         function poll() {
             if (self.readyState !== 1) return;
-            call('read', null, false, function (msg) {
+            call('poll', null, false, function (batch) {
                 if (self.readyState !== 1) return;
-                setTimeout(poll, msg ? 0 : 200);
-                if (!msg) return;
-                var raw = atob(msg.data || ''), bytes = new Uint8Array(raw.length);
-                for (var i=0;i<raw.length;i++) bytes[i] = raw.charCodeAt(i);
-                var data = msg.kind === 1 ? new TextDecoder().decode(bytes) : (self.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]));
-                emit(new MessageEvent('message', {data:data, origin:location.origin}));
+                setTimeout(poll, document.hidden ? 1000 : 0);
+                if (batch) batch.forEach(receive);
             });
+        }
+        function receive(msg) {
+            if (self.readyState !== 1) return;
+            var raw = atob(msg.data || ''), bytes = new Uint8Array(raw.length);
+            for (var i=0;i<raw.length;i++) bytes[i] = raw.charCodeAt(i);
+            var data = msg.kind === 1 ? new TextDecoder().decode(bytes) : (self.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]));
+            emit(new MessageEvent('message', {data:data, origin:location.origin}));
         }
         function flush() {
             if (sending || !queue.length || self.readyState !== 1) return;
