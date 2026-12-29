@@ -414,7 +414,7 @@ static char PlaybackStatus;
     PBTab *tab = [PBTab new]; [self.tabs addObject:tab]; [self selectTab:tab];
 }
 - (UIWebView *)createPage {
-    UIWebView *page = [[UIWebView alloc] initWithFrame:CGRectZero];
+    UIWebView *page = [[UIWebView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
     // Read WebKit's own UA on a fresh, empty document, never from site script.
     if (!self.browserAgent.length) self.browserAgent = [page stringByEvaluatingJavaScriptFromString:@"navigator.userAgent"];
     page.delegate = self; page.scalesPageToFit = YES;
