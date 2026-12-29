@@ -514,10 +514,10 @@ static char PlaybackStatus;
         });
     });
 }
-- (void)findFirst { [self find:0]; }
-- (void)findNext { [self find:1]; }
-- (void)findPrev { [self find:-1]; }
-- (void)find:(NSInteger)direction {
+- (void)findFirst { [self moveFind:0]; }
+- (void)findNext { [self moveFind:1]; }
+- (void)findPrev { [self moveFind:-1]; }
+- (void)moveFind:(NSInteger)direction {
     [self.term resignFirstResponder]; if (!self.term.text.length) return;
     static NSString *fn; static dispatch_once_t once;
     dispatch_once(&once, ^{
