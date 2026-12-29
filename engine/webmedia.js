@@ -10,7 +10,7 @@
     var active, next = 0, current, sources = Object.create(null);
     var endpoint = location.origin + '/.padbrowser/socket/media';
     var proto = HTMLMediaElement.prototype, originalSrc = Object.getOwnPropertyDescriptor(proto, 'src');
-    if (!originalSrc || !originalSrc.configurable || !URL.createObjectURL) return;
+    if (!originalSrc || !originalSrc.configurable || !URL.createObjectURL || !URL.revokeObjectURL) return;
 
     function events(obj) {
         var bus = document.createDocumentFragment();
@@ -146,13 +146,28 @@
         src.readyState='open';
         setTimeout(function () {if (active && current===src) {fire(src.video,'loadstart');fire(src,'sourceopen');}},0);
     }
+    // The bridge lives for one manual selection. Undo both prototype and
+    // element overrides on failure/stop so a later snapshot sees WebKit's src.
+    var undo=[];
+    function override(obj,name,descriptor) {
+        var before=Object.getOwnPropertyDescriptor(obj,name);
+        descriptor.configurable=true;
+        Object.defineProperty(obj,name,descriptor);
+        undo.push(function(){
+            var now=Object.getOwnPropertyDescriptor(obj,name);
+            if(!now || now.get!==descriptor.get || now.value!==descriptor.value)return;
+            if(before)Object.defineProperty(obj,name,before);
+            else delete obj[name];
+        });
+    }
+    function replace(obj,name,value) {override(obj,name,{value:value,writable:true});}
     var create=URL.createObjectURL.bind(URL),revoke=URL.revokeObjectURL.bind(URL);
-    URL.createObjectURL=function (obj) {
+    replace(URL,'createObjectURL',function (obj) {
         if (!(obj instanceof Source)) return create(obj);
         var key='blob:'+location.origin+'/pad-video-'+(++next);
         sources[key]=obj;return key;
-    };
-    URL.revokeObjectURL=function (key) {if(sources[key])delete sources[key];else revoke(key);};
+    });
+    replace(URL,'revokeObjectURL',function (key) {if(sources[key])delete sources[key];else revoke(key);});
     function attach(v,key) {
         var src=sources[key];
         if (!src) return false;
@@ -162,33 +177,40 @@
         }
         current=src;src.video=v;src.ranges=ranges(0,0);src.url=key;
         if (!v.__padSink) {
-            v.__padSink=true;
+            replace(v,'__padSink',true);
+            var muted=v.muted;
+            undo.push(function(){v.muted=muted;});
+            v.muted=true;
             var fields={currentSrc:function(){return current.url;}, buffered:function(){return current.ranges;},
                 seekable:function(){return ranges(0,current.duration||0);},duration:function(){return current.duration;},
                 readyState:function(){return current.ready?4:0;},networkState:function(){return 2;},
                 paused:function(){return !active||active.paused;},ended:function(){return false;},
                 videoWidth:function(){return active&&current.ready?Math.round(active.height*16/9):0;},
                 videoHeight:function(){return active&&current.ready?active.height:0;}};
-            Object.keys(fields).forEach(function(field){Object.defineProperty(v,field,{configurable:true,get:fields[field]});});
-            Object.defineProperty(v,'currentTime',{configurable:true,get:function(){return active?active.time:0;},
+            Object.keys(fields).forEach(function(field){override(v,field,{get:fields[field]});});
+            override(v,'currentTime',{get:function(){return active?active.time:0;},
                 set:function(time){if(active&&Math.abs(time-active.time)>1)fire(v,'seeking');}});
-            v.play=function(){if(active)fire(v,'play');return Promise.resolve();};
-            v.pause=function(){};v.load=function(){};
+            replace(v,'play',function(){if(active)fire(v,'play');return Promise.resolve();});
+            replace(v,'pause',function(){});replace(v,'load',function(){});
         }
         open(src);return true;
     }
-    Object.defineProperty(proto,'src',{configurable:true,get:function(){return current&&current.video===this?current.url:originalSrc.get.call(this);},
+    override(proto,'src',{get:function(){return current&&current.video===this?current.url:originalSrc.get.call(this);},
         set:function(url){if(!attach(this,url))originalSrc.set.call(this,url);}});
     var setAttr=proto.setAttribute;
-    proto.setAttribute=function(name,value){if(name!=='src'||!attach(this,value))setAttr.call(this,name,value);};
-    window.MediaSource=Source;
-    window.SourceBuffer=Buffer;
-    window.__padMedia=function(op,key,height,time,paused){
+    replace(proto,'setAttribute',function(name,value){if(name!=='src'||!attach(this,value))setAttr.call(this,name,value);});
+    replace(window,'MediaSource',Source);
+    replace(window,'SourceBuffer',Buffer);
+    replace(window,'__padMedia',function(op,key,height,time,paused){
         var p=document.getElementById('movie_player');
         if(op==='stop'){
             active=null;
-            if(current)current.sourceBuffers.forEach(function(b){b.abort();});
-            if(p&&p.pauseVideo)p.pauseVideo();
+            try {
+                if(current)current.sourceBuffers.forEach(function(b){b.abort();});
+                if(p&&p.pauseVideo)p.pauseVideo();
+            } finally {
+                while(undo.length)undo.pop()();
+            }
             return 'stopped';
         }
         if(op==='clock'){
@@ -212,9 +234,8 @@
         p.setPlaybackQualityRange(label,label);
         if((!current||current.readyState!=='closed')&&p.loadVideoById)p.loadVideoById(id,time,label);
         open(current);
-        if(current&&current.video)current.video.muted=true;
         p.playVideo();
         if(time>0.5&&p.seekTo)p.seekTo(time,true);
         return 'started';
-    };
+    });
 })();

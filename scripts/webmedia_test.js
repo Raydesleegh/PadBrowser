@@ -40,17 +40,31 @@ async function run(){
     const wrong={...context,location:new URL('https://example.invalid/watch?v='+id)};
     wrong.window=wrong;wrong.top=wrong;
     vm.runInNewContext(source,wrong);assert.equal(wrong.MediaSource,undefined);
+    // Listing the site's tracks must not change initial media selection.
+    const getLevels=()=>vm.runInNewContext(watch,context)('pageLevels',id);
+    const snapshot=()=>JSON.parse(vm.runInNewContext(watch,context)('snapshot',id)).streamingData;
+    const original=Object.getOwnPropertyDescriptor(Video.prototype,'src');
+    const create=WebURL.createObjectURL, revoke=WebURL.revokeObjectURL;
+    const low='https://r1.googlevideo.com/videoplayback?itag=18';
+    v.src=low;v.muted=false;
+    assert.equal(getLevels(),'720');assert.equal(context.MediaSource,undefined);
+    assert.equal(snapshot().formats[0].url,low);
+    const native=class NativeMediaSource {};
+    context.MediaSource=native;
+    vm.runInNewContext(source,context);
+    assert.equal(getLevels(),'');assert.equal(context.MediaSource,native);
+    delete context.MediaSource;
     vm.runInNewContext(source,context);const Media=context.MediaSource;
     vm.runInNewContext(source,context);assert.equal(context.MediaSource,Media);
     assert.ok(Media.isTypeSupported('video/mp4; codecs="avc1.640028"'));
     assert.ok(!Media.isTypeSupported('video/webm; codecs="vp9"'));
-    const getLevels=()=>vm.runInNewContext(watch,context)('pageLevels',id);
     assert.equal(getLevels(),'720');
     response.videoDetails.videoId='01234567890';assert.equal(getLevels(),'');
     assert.equal(context.__padMedia('start','test-session',720,0,false),'unavailable');
     response.videoDetails.videoId=id;
-    const media=new Media();v.src=WebURL.createObjectURL(media);
-    assert.equal(media.readyState,'closed');
+    // On a manual switch the page must create a fresh source after startup.
+    let media;
+    p.loadVideoById=()=>{media=new Media();v.src=WebURL.createObjectURL(media);};
     assert.equal(context.__padMedia('start','test-session',720,0,false),'started');
     await delay(10);assert.equal(media.readyState,'open');
     const video=media.addSourceBuffer('video/mp4; codecs="avc1.640028"');
@@ -65,7 +79,15 @@ async function run(){
     video.appendBuffer(new Uint8Array([42]));await delay(80);assert.equal(video.updating,true);
     assert.equal(context.__padMedia('clock','test-session',720,5,true),'ok');
     await delay(10);assert.equal(video.updating,false);assert.equal(v.currentTime,5);assert.equal(v.paused,true);
-    context.__padMedia('stop');assert.equal(context.__padMedia('clock','test-session',720,8,false),'error');
+    assert.equal(v.muted,true);
+    const command=context.__padMedia;
+    assert.equal(command('stop'),'stopped');assert.equal(command('clock','test-session',720,8,false),'error');
+    assert.equal(context.MediaSource,undefined);assert.equal(context.SourceBuffer,undefined);
+    assert.equal(context.__padMedia,undefined);assert.equal(v.muted,false);
+    assert.equal(WebURL.createObjectURL,create);assert.equal(WebURL.revokeObjectURL,revoke);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(Video.prototype,'src'),original);
+    assert.equal(v.src,low);assert.equal(snapshot().formats[0].url,low);
+    assert.equal(getLevels(),'720');
     console.log('Legacy media bridge: quality, buffering, pause and teardown passed');
 }
 run().catch(err=>{console.error(err);process.exitCode=1;});

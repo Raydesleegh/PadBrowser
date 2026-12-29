@@ -7,7 +7,9 @@
     var player = document.getElementById('movie_player');
     var video = document.querySelector('#movie_player video, #player video, video.html5-main-video, ytm-player video');
     if (action === 'pageLevels') {
-        if (!window.__padMedia || !player || !player.getPlayerResponse) return '';
+        // Read capabilities without installing a MediaSource implementation.
+        if ((window.MediaSource && !window.__padMedia) || !player || !player.getPlayerResponse ||
+            !player.setPlaybackQualityRange || !player.playVideo) return '';
         var response = player.getPlayerResponse();
         if (!response || !response.videoDetails || response.videoDetails.videoId !== id ||
             !response.playabilityStatus || response.playabilityStatus.status !== 'OK') return '';

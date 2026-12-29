@@ -26,10 +26,9 @@ var script []byte
 //go:embed youtube.js
 var youtubeTaps []byte
 
-//go:embed webmedia.js
-var webMediaScript []byte
-
-var youtubeAdapter = append(append(append([]byte(nil), youtubeTaps...), webMediaScript...), script...)
+// Leave media capability detection to WebKit during initial playback.
+// The native quality chooser loads the bundled webmedia.js on demand.
+var youtubeAdapter = append(append([]byte(nil), youtubeTaps...), script...)
 
 const socketPath = "/.padbrowser/socket/"
 

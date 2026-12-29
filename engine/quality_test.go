@@ -514,3 +514,53 @@ func TestStreamQualityCheckFailures(t *testing.T) {
 		}
 	}
 }
+
+// A resolved 360p MP4 can coexist with an unusable higher MP4 in the
+// same response. Do not discard it or start another watch session.
+func TestStreamFallbackTo360(t *testing.T) {
+	const high = `{"url":"https://r1.googlevideo.com/high","height":720,"mimeType":"video/mp4; codecs=avc1, mp4a"}`
+	snapshot := strings.Replace(lowOnly, `]}}`, `,`+high+`]}}`, 1)
+	snapshot = strings.Replace(snapshot, `"formats":`, `"hlsManifestUrl":"https://manifest.googlevideo.com/bad.m3u8","formats":`, 1)
+	var probes []string
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/fresh" {
+			return fixture(r, "video/mp4", "0000ftypisomfresh"), nil
+		}
+		probes = append(probes, r.URL.Path)
+		switch r.URL.Path {
+		case "/watch":
+			fresh := strings.Replace(lowOnly, "/low", "/fresh", 1)
+			fresh = strings.Replace(fresh, "360", "720", 1)
+			return fixture(r, "text/html", `<script>var ytInitialPlayerResponse = `+fresh+`;</script>`), nil
+		case "/bad.m3u8", "/high":
+			return fixture(r, "text/html", "not media"), nil
+		case "/low":
+			if r.Header.Get("Range") != "bytes=0-15" || r.UserAgent() != "browser" || r.Header.Get("Cookie") != "" {
+				t.Error("wrong MP4 probe headers")
+			}
+			return fixture(r, "video/mp4", "0000ftypisomlow"), nil
+		default:
+			t.Errorf("unnecessary request: %s", r.URL.Path)
+			return nil, errStream
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var opts playbackOptions
+	local, err := preparePlayback(ctx, tr, "https://youtu.be/"+sampleID, youtubeSession{snapshot: snapshot, agent: "browser"}, &opts)
+	if err != nil || local == "" || local != opts.Qualities[360] || opts.Qualities[720] != "" || !opts.Search {
+		t.Fatalf("expected 360p and background HD discovery, got %v, %v", opts.Qualities, err)
+	}
+	if strings.Join(probes, ",") != "/bad.m3u8,/high,/low" {
+		t.Fatal(probes)
+	}
+	// HD discovery may see the same snapshot again. A new URL for the
+	// same height is welcome; the already failed one is not.
+	update := opts.search(youtubeSession{snapshot: snapshot})
+	if update.Qualities[720] == "" || strings.Join(probes[3:], ",") != "/watch" {
+		t.Fatalf("expected fresh HD source, got %v after %v", update, probes)
+	}
+	if !strings.HasSuffix(playGet(t, update.Qualities[720], "", 200), "fresh") {
+		t.Fatal("offered the failed HD source again")
+	}
+}

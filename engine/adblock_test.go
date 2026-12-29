@@ -84,6 +84,9 @@ func TestYouTubeFiltering(t *testing.T) {
 			if !strings.Contains(js, "window.WebSocket") || strings.Contains(js, "__padVideoTaps") != (host == "www.youtube.com") {
 				t.Fatal("video tap handling must depend on the host, not the ad switch")
 			}
+			if strings.Contains(js, "MediaSource") || strings.Contains(js, "__padMedia") {
+				t.Fatal("the document-start adapter must not change the player's media capabilities")
+			}
 			r, css := call(host, adStylePath, on)
 			if r.Headers["Content-Type"] != "text/css" || strings.Contains(css, "adsbygoogle") != on || strings.Contains(css, "ytm-ad-slot-renderer") != yt {
 				t.Fatal("wrong CSS", host, on)

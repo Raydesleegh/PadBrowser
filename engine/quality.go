@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -66,7 +67,7 @@ func qualityMaster(master []byte, height int, visit func(int)) []byte {
 	return out.Bytes()
 }
 
-func (p *playback) collectQualities(player *playerData, failedMP4 string) {
+func (p *playback) collectQualities(player *playerData) {
 	choices := make(map[int]string)
 	p.options.Qualities = choices
 	if len(p.first) > 0 {
@@ -82,7 +83,8 @@ func (p *playback) collectQualities(player *playerData, failedMP4 string) {
 	}
 	stream := player.StreamingData
 	for _, f := range stream.Formats {
-		if len(choices) >= maxQualities || choices[f.Height] != "" || f.URL == failedMP4 || !muxedMP4(f) {
+		if len(choices) >= maxQualities || choices[f.Height] != "" || !muxedMP4(f) ||
+			slices.Contains(p.failedSources, videoSource{address: f.URL}) {
 			continue
 		}
 		local, err := p.registerPinned(videoSource{address: f.URL})
@@ -138,10 +140,14 @@ func (p *playback) additionalHD(ctx context.Context, id string, data []byte, age
 	}
 	report.webSignedIn = report.webSignedIn || player.WebSignedIn
 	extra := &playback{client: p.client, youtube: true, agent: agent, root: p.root + "hd/"}
-	if len(sources) > 0 && sources[0].hls && extra.probeSource(ctx, sources[0], agent) {
+	// The live snapshot may still contain the addresses that failed at
+	// startup. Exclude only those URLs, not a refreshed rendition.
+	extra.failedSources = p.failedSources
+	if len(sources) > 0 && sources[0].hls && !slices.Contains(p.failedSources, sources[0]) &&
+		extra.probeSource(ctx, sources[0], agent) {
 		extra.primary = extra.paths[sources[0]]
 	}
-	extra.collectQualities(&player, "")
+	extra.collectQualities(&player)
 	// Retain the validated master for the first manual selection only.
 	if len(extra.fixedHLS) == 0 {
 		extra.first = nil

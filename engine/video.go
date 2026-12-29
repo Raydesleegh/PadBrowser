@@ -116,18 +116,30 @@ func (player *playerData) sources(data []byte, id string) ([]videoSource, error)
 	if u, err := url.Parse(stream.HLSManifestURL); err == nil && youtubeMediaURL(u) {
 		sources = append(sources, videoSource{u.String(), true})
 	}
-	var best videoSource
+	var best, sd videoSource
 	height := 0
 	for _, f := range stream.Formats {
-		if f.Height <= height || !muxedMP4(f) {
+		wantSD := f.Height == 360 && sd.address == ""
+		if !muxedMP4(f) || (f.Height <= height && !wantSD) {
 			continue
 		}
 		if u, err := url.Parse(f.URL); err == nil && youtubeMediaURL(u) {
-			best, height = videoSource{u.String(), false}, f.Height
+			src := videoSource{address: u.String()}
+			if wantSD {
+				sd = src
+			}
+			if f.Height > height {
+				best, height = src, f.Height
+			}
 		}
 	}
 	if best.address != "" {
 		sources = append(sources, best)
+	}
+	// Keep the page's first resolved 360p MP4 as one bounded fallback.
+	// A higher format in the same response need not be readable.
+	if sd.address != "" && sd != best {
+		sources = append(sources, sd)
 	}
 	return sources, nil
 }
@@ -351,25 +363,23 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 		if err != nil {
 			return videoSource{}, err
 		}
-		failedMP4 := ""
 		for i, source := range sources {
 			if p.probeSource(ctx, source, agent) {
 				if source.hls && i+1 < len(sources) {
 					// One startup fallback from this exact response, never a new identity.
-					p.options.Backup, _ = p.registerPinned(sources[i+1])
+					p.options.Backup, _ = p.registerPinned(sources[len(sources)-1])
 				}
-				p.collectQualities(&player, failedMP4)
+				p.failedSources = sources[:i]
+				p.collectQualities(&player)
 				return source, nil
-			}
-			if !source.hls {
-				failedMP4 = source.address
 			}
 		}
 		if video, audio := adaptivePair(player.StreamingData.AdaptiveFormats); video.URL != "" {
 			if err := p.adaptiveHLS(ctx, video, audio, agent); err != nil {
 				return videoSource{}, errVideoIndex
 			}
-			p.collectQualities(&player, failedMP4)
+			p.failedSources = sources
+			p.collectQualities(&player)
 			return videoSource{p.primary, true}, nil
 		}
 		if len(sources) > 0 {

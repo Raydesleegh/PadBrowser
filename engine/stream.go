@@ -39,6 +39,7 @@ type playback struct {
 	first                      []byte
 	firstUntil                 time.Time
 	primary                    string
+	failedSources              []videoSource // Exact URLs rejected before the initial stream succeeded.
 	hd                         atomic.Pointer[playback]
 	watchChecked, guestChecked bool
 	webSignedIn                bool

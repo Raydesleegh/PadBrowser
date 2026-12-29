@@ -391,21 +391,8 @@ static char PlaybackStatus;
     if (!self.address.editing && [r.URL isEqual:r.mainDocumentURL]) self.address.text = r.URL.absoluteString;
     return YES;
 }
-- (void)installPageMedia:(UIWebView *)view {
-    // Normally installed by the document-start adapter. Also supply the
-    // bundled copy on watch pages if the adapter did not load.
-    if (view != self.web || !self.watchID || self.pageMediaKey) return;
-    static NSString *media;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *path = [NSBundle.mainBundle pathForResource:@"webmedia" ofType:@"js"];
-        media = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    });
-    if (media.length) [view stringByEvaluatingJavaScriptFromString:media];
-}
 - (void)webViewDidStartLoad:(UIWebView *)view {
     if (view != self.web) return;
-    if (self.waitingForPage) [self installPageMedia:view];
     if (!self.playbackID) self.status.text = @"正在请求网页…";
     [self updateButtons];
 }
@@ -422,7 +409,6 @@ static char PlaybackStatus;
             taps = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
         });
         if (taps.length) [view stringByEvaluatingJavaScriptFromString:taps];
-        [self installPageMedia:view];
     }
     if (!view.loading && host.length) {
         PBTab *tab = [self tabFor:view];
@@ -835,11 +821,8 @@ static char PlaybackStatus;
 }
 - (void)findHD {
     self.needsHDSearch = NO;
-    NSArray *pageLevels = [[self watchScript:@"pageLevels"] componentsSeparatedByString:@","];
-    if ([pageLevels containsObject:@"720"] || [pageLevels containsObject:@"1080"]) {
-        self.status.text = @"网页高清可用 · 点「画质」选择";
-        return;
-    }
+    // Advertised page tracks are not proof that WebKit can deliver them.
+    // Keep looking for native renditions while the original stream plays.
     self.qualityNote = @"正在查找高清画质…";
     unsigned long long ticket = self.playbackID;
     // The site can finish populating its player after our initial snapshot.
@@ -938,7 +921,14 @@ static char PlaybackStatus;
             self.resumeTime = CMTimeMakeWithSeconds(now,600); self.resumePlaying = !paused;
             self.quality = @0; [self restoreQuality];
         } else {
+            NSNumber *height = self.pageMediaHeight;
             [self stopPageMedia]; self.qualityButton.enabled = YES;
+            // The original AVPlayer item is still playing. A native source
+            // may also have arrived while the page was collecting fragments.
+            if (self.qualityURLs[height]) {
+                [self switchNativeQuality:height];
+                return;
+            }
         }
         self.qualityNote = reason; self.status.text = reason;
         return;
@@ -975,6 +965,15 @@ static char PlaybackStatus;
     NSDictionary *endpoint = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     self.pageMediaKey = endpoint[@"key"]; self.pageMediaURL = [NSURL URLWithString:endpoint[@"url"]];
     self.pageMediaHeight = height; self.pageTarget = position;
+    // Only a manual selection may change the page's media capabilities.
+    // Doing this during navigation can replace the resolved MP4 with a blob.
+    static NSString *media;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [NSBundle.mainBundle pathForResource:@"webmedia" ofType:@"js"];
+        media = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    });
+    if (media.length) [self.web stringByEvaluatingJavaScriptFromString:media];
     if (![[self pageCommand:@"start" seconds:position paused:NO] isEqual:@"started"]) {
         [self stopPageMedia]; return NO;
     }
@@ -1014,12 +1013,16 @@ static char PlaybackStatus;
     if (height.integerValue && (!url || height.integerValue != 360) &&
         [pageLevels containsObject:height.stringValue] && [self startPageMedia:height]) return;
     if (!url) { self.status.text = @"网页播放器尚未就绪，请刷新观看页"; return; }
+    [self switchNativeQuality:height];
+}
+- (void)switchNativeQuality:(NSNumber *)height {
+    AVPlayer *player = self.streamScreen.player;
+    NSURL *url = self.qualityURLs[height];
     // A master can list HD even though its media requests are denied. Keep
     // the current item playing while the relay checks the selected segment.
     AVPlayerItem *original = player.currentItem;
     unsigned long long ticket = self.playbackID;
-    CMTime position = player.currentTime;
-    double seconds = CMTIME_IS_NUMERIC(position) ? CMTimeGetSeconds(position) : 0;
+    double seconds = [self mediaPosition];
     self.qualityButton.enabled = NO;
     self.status.text = @"正在检查所选画质的视频分片…";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
