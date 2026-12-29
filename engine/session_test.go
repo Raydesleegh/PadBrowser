@@ -46,12 +46,12 @@ func TestYouTubeVerificationRetry(t *testing.T) {
 		}
 	})
 	for _, cookie := range []string{"", "sample=stale"} {
-		local, err := startPlayback(ctx, tr, link, youtubeSession{cookie, agent})
+		local, err := startPlayback(ctx, tr, link, youtubeSession{cookie: cookie, agent: agent})
 		if local != "" || err != errYouTubeLogin {
 			t.Fatalf("expected verification prompt, got %v", err)
 		}
 	}
-	local, err := startPlayback(ctx, tr, link, youtubeSession{"sample=verified", agent})
+	local, err := startPlayback(ctx, tr, link, youtubeSession{cookie: "sample=verified", agent: agent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +62,101 @@ func TestYouTubeVerificationRetry(t *testing.T) {
 	}
 }
 
+func TestWatchMobileRedirect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const mobile = "https://m.youtube.com/watch?v=" + sampleID
+	steps := []struct{ address, cookie, location string }{
+		{"https://www.youtube.com/watch?v=" + sampleID, "desktop=1", mobile},
+		{mobile, "mobile=1", "?v=" + sampleID + "&app=m"},
+		{mobile + "&app=m", "mobile=1", ""},
+		{"https://manifest.googlevideo.com/master/index.m3u8", "", ""},
+	}
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if len(steps) == 0 || r.URL.String() != steps[0].address || r.Header.Get("Cookie") != steps[0].cookie || r.UserAgent() != "webview" {
+			t.Fatalf("unexpected request or credentials: %s", r.URL)
+		}
+		step := steps[0]
+		steps = steps[1:]
+		if step.location != "" {
+			res := fixture(r, "text/html", "")
+			res.StatusCode = 302
+			res.Header.Set("Location", step.location)
+			return res, nil
+		}
+		if r.URL.Path == "/watch" {
+			return fixture(r, "text/html", `<script>var ytInitialPlayerResponse = `+sampleStream+`;</script>`), nil
+		}
+		return fixture(r, "application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:5,\nclip.ts\n#EXT-X-ENDLIST\n"), nil
+	})
+	session := youtubeSession{cookie: "desktop=1", mobileCookie: "mobile=1", agent: "webview"}
+	local, err := startPlayback(ctx, tr, "https://youtu.be/"+sampleID, session)
+	if err != nil || local == "" || len(steps) != 0 {
+		t.Fatalf("mobile playback: %v, %d requests missing", err, len(steps))
+	}
+}
+
+func TestWatchMobileOnlySession(t *testing.T) {
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://m.youtube.com/watch?v="+sampleID || r.Header.Get("Cookie") != "mobile=1" {
+			t.Fatal("did not use mobile web session")
+		}
+		res := fixture(r, "text/html", "")
+		res.StatusCode = 303
+		res.Header.Set("Location", "https://accounts.google.com/ServiceLogin")
+		return res, nil
+	})
+	_, _, err := resolveYouTube(context.Background(), &http.Client{Transport: tr}, sampleID, youtubeSession{mobileCookie: "mobile=1"})
+	if err != errYouTubeLogin {
+		t.Fatalf("expected login prompt, got %v", err)
+	}
+}
+
+func TestWatchRedirectLoop(t *testing.T) {
+	calls := 0
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls > 4 {
+			t.Fatal("redirect loop")
+		}
+		host := "m.youtube.com"
+		if r.URL.Host == host {
+			if r.Header.Get("Cookie") != "" {
+				t.Fatal("desktop cookie sent to mobile host")
+			}
+			host = "www.youtube.com"
+		}
+		res := fixture(r, "text/html", "")
+		res.StatusCode = 307
+		res.Header.Set("Location", "https://"+host+"/watch?v="+sampleID)
+		return res, nil
+	})
+	_, err := watchPlayer(context.Background(), tr, sampleID, youtubeSession{cookie: "desktop=1"})
+	if err != errVideoRedirect || calls != 4 {
+		t.Fatalf("got %v after %d requests", err, calls)
+	}
+}
+
+func TestWatchErrors(t *testing.T) {
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, context.DeadlineExceeded
+	})
+	if _, err := watchPlayer(context.Background(), tr, sampleID, youtubeSession{}); err != errVideoTimeout {
+		t.Fatalf("expected timeout, got %v", err)
+	}
+	tr = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return fixture(r, "text/html", "<html>no player</html>"), nil
+	})
+	if _, err := watchPlayer(context.Background(), tr, sampleID, youtubeSession{}); err != errVideoPage {
+		t.Fatalf("expected missing player data, got %v", err)
+	}
+	res := fixture(nil, "text/html", "private response")
+	res.StatusCode = 403
+	if _, err := readPlayerResponse(res); err == nil || !strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected status without response details, got %v", err)
+	}
+}
+
 func TestWatchNeverForwardsSession(t *testing.T) {
 	for _, tc := range []struct {
 		location string
@@ -69,10 +164,18 @@ func TestWatchNeverForwardsSession(t *testing.T) {
 	}{
 		{"https://accounts.google.com/ServiceLogin", errYouTubeLogin},
 		{"https://consent.youtube.com/", errYouTubeLogin},
-		{"https://sub.www.youtube.com/other", errVideoNetwork},
-		{"https://googlevideo.com/video", errVideoNetwork},
-		{"https://www.youtube.com:8443/other", errVideoNetwork},
-		{"http://www.youtube.com/other", errVideoNetwork},
+		{"/supported_browsers?next_url=%2Fwatch", errVideoBrowser},
+		{"https://sub.www.youtube.com/other", errVideoRedirect},
+		{"https://googlevideo.com/video", errVideoRedirect},
+		{"https://www.youtube.com:8443/other", errVideoRedirect},
+		{"http://www.youtube.com/other", errVideoRedirect},
+		{"https://m.youtube.com/watch?v=01234567890", errVideoRedirect},
+		{"/watch?v=" + sampleID + "&v=01234567890", errVideoRedirect},
+		{"https://m.youtube.com.evil.example/watch?v=" + sampleID, errVideoRedirect},
+		{"https://m.youtube.com:8443/watch?v=" + sampleID, errVideoRedirect},
+		{"https://user@m.youtube.com/watch?v=" + sampleID, errVideoRedirect},
+		{"http://m.youtube.com/watch?v=" + sampleID, errVideoRedirect},
+		{"https://m.youtube.com/other?v=" + sampleID, errVideoRedirect},
 	} {
 		tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.String() != "https://www.youtube.com/watch?v="+sampleID {

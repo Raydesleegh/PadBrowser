@@ -229,7 +229,7 @@ func PBIsYouTubeVideo(address *C.char) C.int {
 }
 
 //export PBStartPlayback
-func PBStartPlayback(n C.ulonglong, address, cookie, agent *C.char, verify *C.int, alternate **C.char) *C.char {
+func PBStartPlayback(n C.ulonglong, address, cookie, mobileCookie, agent *C.char, verify *C.int, alternate **C.char) *C.char {
 	guard.Lock()
 	s := current
 	_, active := pending[uint64(n)]
@@ -242,7 +242,7 @@ func PBStartPlayback(n C.ulonglong, address, cookie, agent *C.char, verify *C.in
 	pending[uint64(n)] = cancel
 	guard.Unlock()
 	// Keep this reservation until dismissal, cancellation or a node change.
-	session := youtubeSession{cookie: C.GoString(cookie), agent: C.GoString(agent)}
+	session := youtubeSession{cookie: C.GoString(cookie), mobileCookie: C.GoString(mobileCookie), agent: C.GoString(agent)}
 	var backup string
 	local, err := preparePlayback(ctx, s.transport, C.GoString(address), session, &backup)
 	if err == errYouTubeLogin {

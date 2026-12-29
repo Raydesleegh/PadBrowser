@@ -48,6 +48,13 @@ static UILabel *Label(NSString *text, CGFloat size, UIColor *color) {
     return v;
 }
 
+static NSString *WatchCookie(NSString *address) {
+    NSURL *watch = [NSURL URLWithString:address];
+    NSArray *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:watch];
+    if (!cookies.count) return @"";
+    return [NSHTTPCookie requestHeaderFieldsWithCookies:cookies][@"Cookie"] ?: @"";
+}
+
 static char PlaybackStatus;
 
 @interface PBTab : NSObject
@@ -619,17 +626,12 @@ static char PlaybackStatus;
     [self.playButton setTitle:@"取消" forState:UIControlStateNormal];
     self.status.text = @"正在通过节点获取正片流…";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        // Fetch a fresh first-party snapshot on every attempt, including
-        // retry after verification. Do not persist it or read Google cookies.
-        NSString *cookie = @"";
-        if (youtube) {
-            NSURL *watch = [NSURL URLWithString:@"https://www.youtube.com/watch"];
-            NSArray *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:watch];
-            if (cookies.count) cookie = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies][@"Cookie"] ?: @"";
-        }
+        // Ask the cookie store separately: host-only cookies must not cross sites.
+        NSString *cookie = youtube ? WatchCookie(@"https://www.youtube.com/watch") : @"";
+        NSString *mobileCookie = youtube ? WatchCookie(@"https://m.youtube.com/watch") : @"";
         int verify = 0; char *alternate = NULL;
         char *raw = PBStartPlayback(ticket, (char *)url.absoluteString.UTF8String,
-            (char *)cookie.UTF8String, (char *)agent.UTF8String, &verify, &alternate);
+            (char *)cookie.UTF8String, (char *)mobileCookie.UTF8String, (char *)agent.UTF8String, &verify, &alternate);
         NSString *backup = alternate ? [NSString stringWithUTF8String:alternate] : nil; free(alternate);
         NSString *result = [NSString stringWithUTF8String:raw]; free(raw);
         dispatch_async(dispatch_get_main_queue(), ^{

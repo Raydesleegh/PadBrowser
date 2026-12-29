@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -161,14 +163,18 @@ func (p *playback) probeSource(ctx context.Context, src videoSource, agent strin
 var (
 	errYouTubeLogin    = errors.New("YouTube 要求登录或确认你不是机器人。请在本应用内完成官方验证，保持当前节点，然后重试。")
 	errVideoRestricted = errors.New("YouTube 未允许当前账号播放此视频，请在官网确认年龄、地区或观看权限。")
-	errVideoFormat     = errors.New("YouTube 未提供本机支持的 HLS 或带声音的 MP4，或当前节点无法读取视频。")
+	errVideoFormat     = errors.New("YouTube 未提供本机支持的 HLS 或带声音的 MP4。")
 	errVideoProbe      = errors.New("视频源不可用或首份播放列表不受支持")
 	errVideoRate       = errors.New("YouTube 暂时限制了当前网络的请求频率，请稍后再试。")
-	errVideoNetwork    = errors.New("无法通过当前节点读取 YouTube，请检查网络后重试。")
+	errVideoNetwork    = errors.New("无法通过当前节点连接 YouTube 观看页，请重试。")
+	errVideoTimeout    = errors.New("请求 YouTube 观看页超时，请重试。")
+	errVideoRedirect   = errors.New("YouTube 观看页跳转异常，已停止加载。")
+	errVideoBrowser    = errors.New("YouTube 提示当前浏览器版本不受支持。")
+	errVideoPage       = errors.New("已打开 YouTube 观看页，但未识别到播放器数据。")
 )
 
 type youtubeSession struct {
-	cookie, agent string
+	cookie, mobileCookie, agent string
 }
 
 // A 429 alone indicates throttling, not necessarily an account problem.
@@ -178,15 +184,19 @@ func readPlayerResponse(res *http.Response) ([]byte, error) {
 		return nil, errYouTubeLogin
 	}
 	if res.StatusCode >= 300 && res.StatusCode < 400 {
-		if dest, e := url.Parse(res.Header.Get("Location")); e == nil &&
-			(dest.Hostname() == "accounts.google.com" || dest.Hostname() == "consent.youtube.com" || dest.Path == "/signin" || strings.HasPrefix(dest.Path, "/sorry/")) {
-			return nil, errYouTubeLogin
+		if dest, e := url.Parse(res.Header.Get("Location")); e == nil {
+			switch {
+			case dest.Hostname() == "accounts.google.com", dest.Hostname() == "consent.youtube.com", dest.Path == "/signin", strings.HasPrefix(dest.Path, "/sorry/"):
+				return nil, errYouTubeLogin
+			case dest.Path == "/supported_browsers" && (dest.Host == "" || dest.Host == "www.youtube.com" || dest.Host == "m.youtube.com"):
+				return nil, errVideoBrowser
+			}
 		}
-		return nil, errVideoNetwork
+		return nil, errVideoRedirect
 	}
 	data, err := readBounded(res.Body, res.ContentLength, maxResource)
 	if err != nil {
-		return nil, errVideoNetwork
+		return nil, fmt.Errorf("读取 YouTube 播放信息失败：%w", err)
 	}
 	if !bytes.Contains(data, []byte("ytInitialPlayerResponse")) && (bytes.Contains(data, []byte("captcha-form")) || bytes.Contains(data, []byte("/sorry/index"))) {
 		return nil, errYouTubeLogin
@@ -195,33 +205,78 @@ func readPlayerResponse(res *http.Response) ([]byte, error) {
 		return nil, errVideoRate
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, errVideoNetwork
+		return nil, fmt.Errorf("YouTube 请求失败（HTTP %d）。", res.StatusCode)
 	}
 	return data, nil
 }
 
-// Read the first-party document through the same node as the browser. Only
-// this fixed HTTPS endpoint gets the browser cookie. RoundTrip never follows
-// redirects; neither the player client nor any subsequent probe stores it.
+// A mobile WebView can be redirected between the desktop and mobile sites.
+// Match the exact origins and watch path used for the native cookie snapshots.
+func watchRedirect(from *url.URL, res *http.Response, id string) *url.URL {
+	switch res.StatusCode {
+	case 301, 302, 303, 307, 308:
+	default:
+		return nil
+	}
+	next, err := from.Parse(res.Header.Get("Location"))
+	if err != nil || next.Scheme != "https" || next.User != nil || next.Opaque != "" ||
+		(next.Host != "www.youtube.com" && next.Host != "m.youtube.com") || next.EscapedPath() != "/watch" {
+		return nil
+	}
+	q, err := url.ParseQuery(next.RawQuery)
+	if err != nil || len(q["v"]) != 1 || q.Get("v") != id || (next.Host == from.Host && next.RequestURI() == from.RequestURI()) {
+		return nil
+	}
+	return next
+}
+
 func watchPlayer(ctx context.Context, tr http.RoundTripper, id string, session youtubeSession) ([]byte, error) {
-	page, err := http.NewRequestWithContext(ctx, "GET", "https://www.youtube.com/watch?v="+id, nil)
-	if err != nil || !videoID.MatchString(id) || tr == nil {
+	if !videoID.MatchString(id) || tr == nil {
 		return nil, errVideoFormat
 	}
-	page.Header.Set("User-Agent", session.agent)
-	if session.cookie != "" {
-		page.Header.Set("Cookie", session.cookie)
+	host := "www.youtube.com"
+	if session.cookie == "" && session.mobileCookie != "" {
+		host = "m.youtube.com"
 	}
-	res, err := tr.RoundTrip(page)
-	if err != nil {
-		return nil, errVideoNetwork
+	u := &url.URL{Scheme: "https", Host: host, Path: "/watch", RawQuery: "v=" + id}
+	for hops := 0; ; hops++ {
+		// Rebuild each request. Never forward a previous host's Cookie header.
+		page, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+		if err != nil {
+			return nil, errVideoFormat
+		}
+		page.Header.Set("User-Agent", session.agent)
+		page.Header.Set("Accept", "text/html")
+		cookie := session.cookie
+		if u.Host == "m.youtube.com" {
+			cookie = session.mobileCookie
+		}
+		if cookie != "" {
+			page.Header.Set("Cookie", cookie)
+		}
+		res, err := tr.RoundTrip(page)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return nil, errVideoTimeout
+			}
+			return nil, errVideoNetwork
+		}
+		if next := watchRedirect(u, res, id); next != nil && hops < 3 {
+			res.Body.Close()
+			u = next
+			continue
+		}
+		html, err := readPlayerResponse(res)
+		if err != nil {
+			return nil, err
+		}
+		start, end := initialPlayerRange(html)
+		if start == end {
+			return nil, errVideoPage
+		}
+		return html[start:end], nil
 	}
-	html, err := readPlayerResponse(res)
-	if err != nil {
-		return nil, err
-	}
-	start, end := initialPlayerRange(html)
-	return html[start:end], nil
 }
 
 func guestPlayer(ctx context.Context, client *http.Client, id string) ([]byte, error) {
@@ -274,10 +329,10 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 		}
 		return videoSource{}, errVideoFormat
 	}
-	if session.cookie == "" {
+	if session.cookie == "" && session.mobileCookie == "" {
 		data, err := guestPlayer(ctx, client, id)
 		src, err := lookup(data, err, iosUA)
-		if err != errVideoFormat && err != errVideoNetwork && err != errVideoProbe {
+		if err == nil || err == errYouTubeLogin || err == errVideoRate || err == errVideoRestricted {
 			return src, iosUA, err
 		}
 	}
