@@ -37,6 +37,7 @@ type playback struct {
 	first           []byte
 	firstUntil      time.Time
 	primary, backup string
+	generated       map[string][]byte
 }
 
 func (p *playback) allowed(u *url.URL) bool {
@@ -45,6 +46,25 @@ func (p *playback) allowed(u *url.URL) bool {
 }
 
 var errStream = errors.New("不支持的视频地址或播放列表")
+
+// Reserve the actual port before a watch document receives its CSP. The
+// server is not started until the video and its upstreams have been checked.
+type mediaEndpoint struct {
+	net.Listener
+	root string
+}
+
+func openEndpoint() (*mediaEndpoint, error) {
+	var secret [24]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return nil, errStream
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, errors.New("无法启动本机播放服务")
+	}
+	return &mediaEndpoint{listener, "http://" + listener.Addr().String() + "/" + hex.EncodeToString(secret[:]) + "/"}, nil
+}
 
 func startPlayback(ctx context.Context, tr http.RoundTripper, address string, session youtubeSession) (string, error) {
 	return preparePlayback(ctx, tr, address, session, nil)
@@ -64,15 +84,15 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 		next.Header.Del("Referer")
 		return nil
 	}}
-	var secret [24]byte
-	if _, err = rand.Read(secret[:]); err != nil || ctx.Err() != nil {
-		return "", errStream
+	endpoint := session.endpoint
+	if endpoint == nil {
+		endpoint, err = openEndpoint()
+		if err != nil {
+			return "", err
+		}
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return "", errors.New("无法启动本机播放服务")
-	}
-	p.root = "http://" + listener.Addr().String() + "/" + hex.EncodeToString(secret[:]) + "/"
+	listener := endpoint.Listener
+	p.root = endpoint.root
 	serving := false
 	defer func() {
 		if !serving {
@@ -96,9 +116,12 @@ func preparePlayback(ctx context.Context, tr http.RoundTripper, address string, 
 			return "", errors.New("请使用 YouTube 视频链接或 MP4、M4V、MOV、M3U8 直链")
 		}
 	}
-	local, err := p.registerPinned(source)
-	if err != nil {
-		return "", err
+	local := p.primary
+	if local == "" {
+		local, err = p.registerPinned(source)
+		if err != nil {
+			return "", err
+		}
 	}
 	if ctx.Err() != nil {
 		return "", errStream
@@ -169,11 +192,16 @@ func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := "http://" + r.Host + r.URL.Path
 	src, ok := p.resources[key]
 	p.mu.Unlock()
-	if !ok || (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" {
+	generated := p.generated[key]
+	if (!ok && generated == nil) || (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" {
 		w.WriteHeader(404)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if generated != nil {
+		writeManifest(w, r, generated)
+		return
+	}
 	method := r.Method
 	if src.hls {
 		p.mu.Lock()

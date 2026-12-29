@@ -202,6 +202,7 @@ func TestYouTubePlaybackDecisions(t *testing.T) {
 		{`{"playabilityStatus":{"status":"ERROR","reason":"请登录以确认你不是机器人"}}`, errYouTubeLogin},
 		{`{"playabilityStatus":{"status":"UNPLAYABLE","reason":"Members only"}}`, errVideoRestricted},
 		{`{"videoDetails":{"videoId":"abcdefghI_0"},"playabilityStatus":{"status":"OK"}}`, errVideoFormat},
+		{`{"videoDetails":{"videoId":"abcdefghI_0"},"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"signatureCipher":"unavailable"}]}}`, errVideoAddress},
 	} {
 		tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path != "/watch" {

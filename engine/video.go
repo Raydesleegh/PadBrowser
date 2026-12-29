@@ -55,21 +55,28 @@ func youtubeMediaURL(u *url.URL) bool {
 	return u != nil && u.Scheme == "https" && u.User == nil && (onDomain(filterHost(u), "googlevideo.com") || onDomain(filterHost(u), "youtube.com"))
 }
 
-// Decode only the requested video's content, not adPlacements, playerAds,
-// recommendations, video-only adaptive tracks or encrypted URLs.
-func videoSources(data []byte, id string) ([]videoSource, error) {
-	var player struct {
-		VideoDetails      struct{ VideoID string }
-		PlayabilityStatus struct{ Status, Reason string }
-		StreamingData     struct {
-			HLSManifestURL string
-			Formats        []struct {
-				URL, MimeType string
-				Height        int
-			}
-		}
+type playerData struct {
+	VideoDetails      struct{ VideoID string }
+	PlayabilityStatus struct{ Status, Reason string }
+	StreamingData     struct {
+		HLSManifestURL           string
+		Formats, AdaptiveFormats []playerFormat
 	}
-	if json.NewDecoder(bytes.NewReader(data)).Decode(&player) != nil {
+}
+
+type playerFormat struct {
+	URL, MimeType         string
+	Height                int
+	InitRange, IndexRange struct{ Start, End string }
+}
+
+// Decode only the requested video's content, not ads or recommendations.
+func videoSources(data []byte, id string) ([]videoSource, error) {
+	return new(playerData).sources(data, id)
+}
+
+func (player *playerData) sources(data []byte, id string) ([]videoSource, error) {
+	if json.NewDecoder(bytes.NewReader(data)).Decode(player) != nil {
 		return nil, errVideoFormat
 	}
 	if player.VideoDetails.VideoID != "" && player.VideoDetails.VideoID != id {
@@ -163,7 +170,9 @@ func (p *playback) probeSource(ctx context.Context, src videoSource, agent strin
 var (
 	errYouTubeLogin    = errors.New("YouTube 要求登录或确认你不是机器人。请在本应用内完成官方验证，保持当前节点，然后重试。")
 	errVideoRestricted = errors.New("YouTube 未允许当前账号播放此视频，请在官网确认年龄、地区或观看权限。")
-	errVideoFormat     = errors.New("YouTube 未提供本机支持的 HLS 或带声音的 MP4。")
+	errVideoFormat     = errors.New("未找到可用的 HLS、带声音的 MP4 或 H.264 + AAC 分轨。")
+	errVideoAddress    = errors.New("YouTube 返回了播放格式，但没有提供可直接读取的媒体地址。")
+	errVideoIndex      = errors.New("YouTube 音视频分轨索引无法读取或不受支持。")
 	errVideoProbe      = errors.New("视频源不可用或首份播放列表不受支持")
 	errVideoRate       = errors.New("YouTube 暂时限制了当前网络的请求频率，请稍后再试。")
 	errVideoNetwork    = errors.New("无法通过当前节点连接 YouTube 观看页，请重试。")
@@ -174,7 +183,8 @@ var (
 )
 
 type youtubeSession struct {
-	cookie, mobileCookie, agent string
+	cookie, mobileCookie, agent, snapshot string
+	endpoint                              *mediaEndpoint
 }
 
 // A 429 alone indicates throttling, not necessarily an account problem.
@@ -311,7 +321,8 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 		if err != nil {
 			return videoSource{}, err
 		}
-		sources, err := videoSources(data, id)
+		var player playerData
+		sources, err := player.sources(data, id)
 		if err != nil {
 			return videoSource{}, err
 		}
@@ -324,12 +335,37 @@ func (p *playback) resolve(ctx context.Context, id string, session youtubeSessio
 				return source, nil
 			}
 		}
+		if video, audio := adaptivePair(player.StreamingData.AdaptiveFormats); video.URL != "" {
+			if err := p.adaptiveHLS(ctx, video, audio, agent); err != nil {
+				return videoSource{}, errVideoIndex
+			}
+			return videoSource{p.primary, true}, nil
+		}
 		if len(sources) > 0 {
 			return videoSource{}, errVideoProbe
 		}
+		stream := player.StreamingData
+		if len(stream.Formats)+len(stream.AdaptiveFormats) > 0 {
+			for _, formats := range [][]playerFormat{stream.Formats, stream.AdaptiveFormats} {
+				for _, f := range formats {
+					if f.URL != "" {
+						return videoSource{}, errVideoFormat
+					}
+				}
+			}
+			return videoSource{}, errVideoAddress
+		}
 		return videoSource{}, errVideoFormat
 	}
-	if session.cookie == "" && session.mobileCookie == "" {
+	// Prefer the page's current player response, including URLs resolved by
+	// the site itself. Never retry authentication or playback denials.
+	if session.snapshot != "" && len(session.snapshot) <= maxPlayerJSON {
+		src, err := lookup([]byte(session.snapshot), nil, session.agent)
+		if err == nil || err == errYouTubeLogin || err == errVideoRate || err == errVideoRestricted {
+			return src, session.agent, err
+		}
+	}
+	if session.snapshot == "" && session.endpoint == nil && session.cookie == "" && session.mobileCookie == "" {
 		data, err := guestPlayer(ctx, client, id)
 		src, err := lookup(data, err, iosUA)
 		if err == nil || err == errYouTubeLogin || err == errVideoRate || err == errVideoRestricted {

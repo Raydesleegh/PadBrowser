@@ -28,7 +28,7 @@ flags="-target arm64-apple-ios12.0 -isysroot $SDKROOT"
 plutil -convert binary1 -o "$app/Info.plist" ios/Info.plist
 xcrun ibtool --compile "$app/Launch.storyboardc" ios/Launch.storyboard \
     --target-device ipad --minimum-deployment-target 12.0 --sdk "$SDKROOT"
-cp ios/find.js engine/youtube.js "$app/"
+cp ios/find.js ios/watch.js engine/youtube.js "$app/"
 python3 scripts/icons.py "$app"
 xcrun vtool -show-build "$app/PadBrowser" | tee "$out/version.txt"
 grep -Eq '(minos|version) 12\.0([. ]|$)' "$out/version.txt"

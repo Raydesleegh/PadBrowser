@@ -1,5 +1,5 @@
-// Route taps before the YouTube SPA changes history. A real top-level
-// navigation reaches UIWebViewDelegate, which cancels it and starts AVPlayer.
+// Force a top-level watch document (including for SPA taps) so WebKit can
+// receive a new per-video CSP. The native delegate selects the player.
 (function () {
     'use strict';
     if (window !== window.top || window.__padVideoTaps ||
