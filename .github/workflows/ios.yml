@@ -1,0 +1,27 @@
+name: PadBrowser IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.12'
+          cache-dependency-path: engine/go.sum
+      - name: Test tunnel and build iPad IPA
+        run: bash scripts/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PadBrowser-iOS12-arm64
+          path: build/PadBrowser.ipa
+          if-no-files-found: error
+          retention-days: 7

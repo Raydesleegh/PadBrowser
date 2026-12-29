@@ -1,0 +1,201 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// AVPlayer may bypass NSURLProtocol. Give it only an ephemeral loopback URL.
+// Its opaque paths identify resources registered by this playback, never a
+// client-provided destination. Only the existing node transport fetches media.
+type playback struct {
+	client      *http.Client
+	youtube     bool
+	agent, root string
+	mu          sync.Mutex
+	paths       map[videoSource]string
+	resources   map[string]videoSource
+	urlBytes    int
+}
+
+func (p *playback) allowed(u *url.URL) bool {
+	return u != nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") &&
+		(!p.youtube || youtubeMediaURL(u)) && !isAdRequest(filterHost(u), u.Path)
+}
+
+var errStream = errors.New("不支持的视频地址或播放列表")
+
+func startPlayback(ctx context.Context, tr http.RoundTripper, address string, session youtubeSession) (string, error) {
+	u, err := url.Parse(address)
+	if err != nil || tr == nil {
+		return "", errStream
+	}
+	id := youtubeID(u)
+	p := &playback{youtube: id != "", agent: safariUA, paths: make(map[videoSource]string), resources: make(map[string]videoSource)}
+	p.client = &http.Client{Transport: tr, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if len(via) > 8 || !p.allowed(next.URL) || (via[len(via)-1].URL.Scheme == "https" && next.URL.Scheme != "https") {
+			return errStream
+		}
+		next.Header.Del("Referer")
+		return nil
+	}}
+	source := videoSource{address: address}
+	if p.youtube {
+		resolve, cancel := context.WithTimeout(ctx, 35*time.Second)
+		defer cancel()
+		source, p.agent, err = resolveYouTube(resolve, p.client, id, session)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		switch strings.ToLower(path.Ext(u.Path)) {
+		case ".m3u8":
+			source.hls = true
+		case ".mp4", ".m4v", ".mov":
+		default:
+			return "", errors.New("请使用 YouTube 视频链接或 MP4、M4V、MOV、M3U8 直链")
+		}
+	}
+	var secret [24]byte
+	if _, err = rand.Read(secret[:]); err != nil || ctx.Err() != nil {
+		return "", errStream
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", errors.New("无法启动本机播放服务")
+	}
+	p.root = "http://" + listener.Addr().String() + "/" + hex.EncodeToString(secret[:]) + "/"
+	local, err := p.register(source)
+	if err != nil {
+		listener.Close()
+		return "", err
+	}
+	srv := &http.Server{Handler: p, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
+	context.AfterFunc(ctx, func() { srv.Close() })
+	go srv.Serve(listener)
+	return local, nil
+}
+
+func (p *playback) register(src videoSource) (string, error) {
+	u, err := url.Parse(src.address)
+	if err != nil || !p.allowed(u) || len(src.address) > 16384 {
+		return "", errStream
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if local, ok := p.paths[src]; ok {
+		return local, nil
+	}
+	// Bound memory even for an endlessly changing live playlist.
+	if len(p.paths) >= 30000 || p.urlBytes+len(src.address) > 16<<20 {
+		return "", errStream
+	}
+	ext := strings.ToLower(path.Ext(u.Path))
+	if src.hls {
+		ext = ".m3u8"
+	} else {
+		switch ext {
+		case ".ts", ".m4s", ".aac", ".vtt", ".mov", ".m4v":
+		default:
+			ext = ".mp4"
+		}
+	}
+	local := p.root + strconv.Itoa(len(p.paths)) + ext
+	p.paths[src], p.resources[local] = local, src
+	p.urlBytes += len(src.address)
+	return local, nil
+}
+
+var mediaRange = regexp.MustCompile(`^bytes=([0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19})$`)
+
+func (p *playback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	src, ok := p.resources["http://"+r.Host+r.URL.Path]
+	p.mu.Unlock()
+	if !ok || (r.Method != "GET" && r.Method != "HEAD") || r.URL.RawQuery != "" {
+		w.WriteHeader(404)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	method := r.Method
+	if src.hls {
+		method = "GET"
+	}
+	req, err := http.NewRequestWithContext(r.Context(), method, src.address, nil)
+	if err != nil {
+		w.WriteHeader(400)
+		return
+	}
+	req.Header.Set("User-Agent", p.agent)
+	req.Header.Set("Accept-Encoding", "identity")
+	if v := r.Header.Get("Range"); !src.hls && mediaRange.MatchString(v) {
+		req.Header.Set("Range", v)
+	}
+	res, err := p.client.Do(req)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	defer res.Body.Close()
+	if (res.StatusCode != 200 && res.StatusCode != 206) || (res.Header.Get("Content-Encoding") != "" && res.Header.Get("Content-Encoding") != "identity") {
+		w.WriteHeader(502)
+		return
+	}
+	if src.hls {
+		manifest, err := p.playlist(res.Request.URL, res.Body)
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Content-Length", strconv.Itoa(len(manifest)))
+		if r.Method == "GET" {
+			w.Write(manifest)
+		}
+		return
+	}
+	// Never forward remote redirects, playlist MIME types or a disguised
+	// manifest to the native player. Stream the bytes without a file cache.
+	kind, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";")
+	switch strings.ToLower(kind) {
+	case "video/mp4", "video/mp2t", "audio/mp4", "audio/aac", "video/quicktime", "text/vtt", "application/octet-stream", "video/x-m4v":
+	case "":
+		kind = "application/octet-stream"
+	default:
+		w.WriteHeader(502)
+		return
+	}
+	reader := bufio.NewReader(res.Body)
+	if r.Method == "GET" && (res.StatusCode == 200 || strings.HasPrefix(res.Header.Get("Content-Range"), "bytes 0-")) {
+		start, _ := reader.Peek(16)
+		if bytes.HasPrefix(bytes.TrimSpace(bytes.TrimPrefix(start, []byte{0xef, 0xbb, 0xbf})), []byte("#")) {
+			w.WriteHeader(502)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", kind)
+	for _, key := range []string{"Content-Length", "Content-Range", "Accept-Ranges"} {
+		if value := res.Header.Get(key); value != "" {
+			w.Header().Set(key, value)
+		}
+	}
+	w.WriteHeader(res.StatusCode)
+	if r.Method == "GET" {
+		io.Copy(w, reader)
+	}
+}

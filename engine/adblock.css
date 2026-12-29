@@ -1,0 +1,9 @@
+/* Specific slots only: avoid broad substring matches like [class*="ad"]. */
+ins.adsbygoogle, .adsbygoogle, [data-ad-client][data-ad-slot],
+[id^="div-gpt-ad-"], [id^="google_ads_iframe_"],
+iframe[src*=".doubleclick.net/"], iframe[src*=".googlesyndication.com/"],
+.ad-banner, .ad-slot, .ad-unit, .adsbox, .advertisement, .advertisement-container,
+#banner-ad, #sidebar-ad, #top-ad, #bottom-ad,
+.OUTBRAIN, .trc_related_container, [id^="taboola-"] {
+    display: none !important;
+}

@@ -1,0 +1,10 @@
+.check/
+build/
+*.ipa
+.DS_Store
+*.local
+*.log
+.env
+config.json
+
+PadBrowser-source.zip

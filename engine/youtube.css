@@ -1,0 +1,16 @@
+/* Desktop, mobile and embedded players. CSS also covers newly loaded cards.
+   Leave playback controls, including the skip button, available. */
+#masthead-ad, #player-ads, #panels ytd-ads-engagement-panel-content-renderer,
+ytd-ad-slot-renderer, ytm-ad-slot-renderer, yt-ad-slot-view-model,
+ytd-display-ad-renderer, ytm-display-ad-renderer,
+ytd-in-feed-ad-layout-renderer, ytm-in-feed-ad-layout-renderer,
+ytd-promoted-video-renderer, ytm-promoted-video-renderer,
+ytd-promoted-sparkles-web-renderer, ytm-promoted-sparkles-web-renderer,
+ytd-promoted-sparkles-text-search-renderer, ytm-promoted-sparkles-text-search-renderer,
+ytd-banner-promo-renderer, ytd-video-masthead-ad-v3-renderer,
+ytd-companion-slot-renderer, ytm-companion-slot-renderer,
+ytd-action-companion-ad-renderer, ytm-action-companion-ad-renderer,
+ytd-rich-item-renderer[is-ad], ytd-reel-video-renderer[is-ad],
+.ytp-ad-overlay-container, .ytp-ad-image-overlay, .ytp-ad-text-overlay {
+    display: none !important;
+}
